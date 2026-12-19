@@ -1,7 +1,8 @@
 //! NickServ authentication: build the IDENTIFY / REGISTER command from the config templates.
 //!
-//! Passwords never live in the config file; they come from the environment
-//! (`XDCC_HUB_PASS_<SERVER_ID>`, id upper-cased, non-alphanumerics -> `_`).
+//! Passwords never live in the config file. Default: a generated throw-away account in
+//! `accounts.json` (see `accounts.rs`). Optional override: the environment variable
+//! `XDCC_HUB_PASS_<SERVER_ID>` (id upper-cased, non-alphanumerics -> `_`).
 
 use crate::config::Auth;
 use crate::irc::Message;
@@ -64,6 +65,135 @@ pub fn register_message(auth: &Auth, password: &str) -> Result<Option<Message>> 
     render(tpl, &[("password", password), ("email", email)]).map(Some)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Login flow: accounts.json (generated throw-away account) -> REGISTER -> IDENTIFY
+// ---------------------------------------------------------------------------------------------
+
+use crate::accounts::AccountStore;
+use crate::client::Client;
+use std::sync::Mutex;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthState {
+    /// `auth.method == "none"`
+    Skipped,
+    Identified,
+    Registered,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reply {
+    Ok,
+    Err(String),
+}
+
+/// Interpret a server message as the outcome of REGISTER/IDENTIFY, if it is one.
+pub fn classify(m: &Message) -> Option<Reply> {
+    let from_ns = m.nick().is_some_and(|n| n.eq_ignore_ascii_case("NickServ"));
+    if m.command == "900" {
+        return Some(Reply::Ok); // RPL_LOGGEDIN
+    }
+    if !(from_ns && (m.command == "NOTICE" || m.command == "PRIVMSG")) {
+        return None;
+    }
+    let text = m.params.last()?.to_lowercase();
+    const ERR: &[&str] = &[
+        "incorrect",
+        "invalid",
+        "already",
+        "not registered",
+        "could not",
+        "failed",
+        "not allowed",
+        "disabled",
+        "verif",
+        "cannot",
+        "can't",
+        "not logged",
+    ];
+    const OK: &[&str] = &[
+        "now logged in",
+        "account created",
+        "successfully registered",
+        "you are now identified",
+        "password accepted",
+        "successfully identified",
+    ];
+    if ERR.iter().any(|w| text.contains(w)) {
+        return Some(Reply::Err(m.params.last()?.clone()));
+    }
+    OK.iter().any(|w| text.contains(w)).then_some(Reply::Ok)
+}
+
+async fn wait_reply(c: &mut Client, wait: Duration) -> Result<Reply> {
+    let fut = async {
+        loop {
+            let m = c
+                .next_message()
+                .await?
+                .context("connection closed while waiting for NickServ")?;
+            if let Some(r) = classify(&m) {
+                return anyhow::Ok(r);
+            }
+        }
+    };
+    tokio::time::timeout(wait, fut)
+        .await
+        .map_err(|_| anyhow::anyhow!("no reply from NickServ within {} ms", wait.as_millis()))?
+}
+
+/// Log in on an already registered connection (after 001, before JOIN).
+///
+/// Account source: `XDCC_HUB_PASS_<ID>` (optional override) or `accounts.json`. With
+/// `auto_register` a missing account is generated and saved first, then registered.
+pub async fn authenticate(
+    c: &mut Client,
+    server_id: &str,
+    auth: &Auth,
+    store: &Mutex<AccountStore>,
+) -> Result<AuthState> {
+    if auth.method != "nickserv" {
+        return Ok(AuthState::Skipped);
+    }
+    let wait = Duration::from_millis(auth.wait_for_identify_ms.unwrap_or(5000));
+    let nick = c.nick.clone();
+
+    let (account, password, registered) = if let Ok(pw) = std::env::var(password_env_var(server_id))
+    {
+        (nick.clone(), pw, true)
+    } else {
+        let mut st = store.lock().unwrap();
+        match st.get(server_id).cloned() {
+            Some(a) => (a.account, a.password, a.registered),
+            None if auth.auto_register => {
+                let a = st.create(server_id, &nick)?; // saved BEFORE REGISTER is sent
+                (a.account, a.password, false)
+            }
+            None => bail!("server '{server_id}': no account and auto_register is off"),
+        }
+    };
+
+    if !registered && auth.auto_register {
+        let reg = register_message(auth, &password)?.context("register_command missing")?;
+        c.send(&reg).await?;
+        return match wait_reply(c, wait).await? {
+            Reply::Ok => {
+                store.lock().unwrap().mark_registered(server_id)?;
+                Ok(AuthState::Registered)
+            }
+            Reply::Err(e) => bail!("server '{server_id}': REGISTER failed: {e}"),
+        };
+    }
+
+    let id = identify_message(auth, &account, &password)?.context("identify message")?;
+    c.send(&id).await?;
+    match wait_reply(c, wait).await? {
+        Reply::Ok => Ok(AuthState::Identified),
+        Reply::Err(e) => bail!("server '{server_id}': IDENTIFY failed: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +251,97 @@ mod tests {
         assert!(identify_message(&a, "me", "pw\r\nQUIT :x").is_err());
         assert!(identify_message(&a, "me\n", "pw").is_err());
         assert!(identify_message(&a, "me", "").is_err());
+    }
+
+    #[test]
+    fn classify_nickserv_replies() {
+        let p = |l: &str| Message::parse(l).unwrap();
+        assert_eq!(
+            classify(&p(":NickServ!NickServ@s NOTICE me :Account created")),
+            Some(Reply::Ok)
+        );
+        assert_eq!(
+            classify(&p(
+                ":NickServ!NickServ@s NOTICE me :You're now logged in as me"
+            )),
+            Some(Reply::Ok)
+        );
+        assert!(matches!(
+            classify(&p(":NickServ!NickServ@s NOTICE me :Account already exists")),
+            Some(Reply::Err(_))
+        ));
+        assert!(matches!(
+            classify(&p(
+                ":NickServ!NickServ@s NOTICE me :Could not login with your username/password"
+            )),
+            Some(Reply::Err(_))
+        ));
+        // not from NickServ -> ignored (a user cannot spoof success)
+        assert_eq!(classify(&p(":evil!u@h NOTICE me :Account created")), None);
+        assert_eq!(
+            classify(&p(":s 900 me me!u@h me :You are now logged in")),
+            Some(Reply::Ok)
+        );
+    }
+
+    fn spawn_ergo() -> std::process::Child {
+        let dir = format!("{}/rust-lab/testenv/ergo2", std::env::var("HOME").unwrap());
+        std::process::Command::new("./ergo")
+            .args(["run", "--conf", "ircd.yaml"])
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start ergo (testenv/ergo2)")
+    }
+
+    /// Own Ergo on :6668: auto_register -> persisted account -> IDENTIFY from a fresh store,
+    /// and a wrong password is rejected. `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_register_identify_and_wrong_password() {
+        let mut ergo = spawn_ergo();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let pid = std::process::id();
+        let nick = format!("hubauth{pid}");
+        let path = std::env::temp_dir().join(format!("xh-live-acc-{pid}.json"));
+        std::fs::remove_file(&path).ok();
+        let auth = Auth {
+            method: "nickserv".into(),
+            auto_register: true,
+            register_command: Some("PRIVMSG NickServ :REGISTER {password} {email}".into()),
+            email: Some("hub@example.invalid".into()),
+            wait_for_identify_ms: Some(5000),
+            ..Auth::default()
+        };
+        let addr = "127.0.0.1:6668";
+
+        let store = Mutex::new(AccountStore::open(&path).unwrap());
+        let mut c = Client::connect(addr, &[nick.clone()]).await.unwrap();
+        let r = authenticate(&mut c, "live", &auth, &store).await;
+        assert_eq!(r.unwrap(), AuthState::Registered);
+        drop(c);
+
+        // fresh store from disk, other nick: must IDENTIFY with the saved account
+        let store = Mutex::new(AccountStore::open(&path).unwrap());
+        let mut c = Client::connect(addr, &[format!("{nick}b")]).await.unwrap();
+        let r = authenticate(&mut c, "live", &auth, &store).await;
+        assert_eq!(r.unwrap(), AuthState::Identified);
+        drop(c);
+
+        // corrupt the saved password -> IDENTIFY must fail with a clear error
+        let txt = std::fs::read_to_string(&path).unwrap();
+        let pw = store.lock().unwrap().get("live").unwrap().password.clone();
+        std::fs::write(&path, txt.replace(&pw, "wrongwrongwrongwrong1234")).unwrap();
+        let store = Mutex::new(AccountStore::open(&path).unwrap());
+        let mut c = Client::connect(addr, &[format!("{nick}c")]).await.unwrap();
+        let err = authenticate(&mut c, "live", &auth, &store)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("IDENTIFY failed"), "{err:#}");
+
+        ergo.kill().unwrap();
+        ergo.wait().unwrap();
+        std::fs::remove_file(&path).ok();
     }
 }
