@@ -1,0 +1,129 @@
+//! Single IRC connection: registration, nick fallback, PING/PONG, channel join.
+
+use crate::irc::Message;
+use anyhow::{Context, Result, bail};
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpStream;
+use tokio_util::codec::{Framed, LinesCodec};
+
+pub struct Client {
+    framed: Framed<TcpStream, LinesCodec>,
+    pub nick: String,
+}
+
+impl Client {
+    /// Connect, register (trying `nicks` in order on 433) and wait for RPL_WELCOME (001).
+    pub async fn connect(addr: &str, nicks: &[String]) -> Result<Self> {
+        let stream = TcpStream::connect(addr)
+            .await
+            .with_context(|| format!("connect {addr}"))?;
+        let mut framed = Framed::new(stream, LinesCodec::new_with_max_length(8192));
+        let mut idx = 0;
+        let first = nicks.first().context("no nick configured")?;
+        framed
+            .send(Message::new("NICK", &[first]).to_string())
+            .await?;
+        framed
+            .send(Message::new("USER", &[first, "0", "*", first]).to_string())
+            .await?;
+        loop {
+            let line = framed.next().await.context("connection closed")??;
+            let Some(msg) = Message::parse(&line) else {
+                continue;
+            };
+            match msg.command.as_str() {
+                "001" => {
+                    let nick = msg
+                        .params
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| nicks[idx].clone());
+                    return Ok(Self { framed, nick });
+                }
+                "433" => {
+                    idx += 1;
+                    let Some(next) = nicks.get(idx) else {
+                        bail!("all nicks in use");
+                    };
+                    framed
+                        .send(Message::new("NICK", &[next]).to_string())
+                        .await?;
+                }
+                "PING" => pong(&mut framed, &msg).await?,
+                _ => {}
+            }
+        }
+    }
+
+    pub async fn send(&mut self, msg: &Message) -> Result<()> {
+        self.framed.send(msg.to_string()).await?;
+        Ok(())
+    }
+
+    pub async fn join(&mut self, channel: &str) -> Result<()> {
+        self.send(&Message::new("JOIN", &[channel])).await
+    }
+
+    /// Next message; answers PING transparently. `None` on EOF.
+    pub async fn next_message(&mut self) -> Result<Option<Message>> {
+        loop {
+            let Some(line) = self.framed.next().await else {
+                return Ok(None);
+            };
+            let Some(msg) = Message::parse(&line?) else {
+                continue;
+            };
+            if msg.command == "PING" {
+                pong(&mut self.framed, &msg).await?;
+                continue;
+            }
+            return Ok(Some(msg));
+        }
+    }
+}
+
+async fn pong(framed: &mut Framed<TcpStream, LinesCodec>, ping: &Message) -> Result<()> {
+    let token = ping.params.first().map(String::as_str).unwrap_or("");
+    framed
+        .send(Message::new("PONG", &[token]).to_string())
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    /// Fake server: rejects first nick with 433, welcomes second, pings, expects PONG.
+    #[tokio::test]
+    async fn nick_fallback_and_ping() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            while let Some(line) = r.next_line().await.unwrap() {
+                if line == "NICK a" {
+                    w.write_all(b":s 433 * a :in use\r\n").await.unwrap();
+                } else if line == "NICK b" {
+                    w.write_all(b":s 001 b :welcome\r\nPING :tok\r\n")
+                        .await
+                        .unwrap();
+                } else if line == "PONG tok" {
+                    return true;
+                }
+            }
+            false
+        });
+        let mut c = Client::connect(&addr, &["a".into(), "b".into()])
+            .await
+            .unwrap();
+        assert_eq!(c.nick, "b");
+        // Drives the read loop so the PING gets answered.
+        let _ = c.next_message().await;
+        assert!(srv.await.unwrap());
+    }
+}
