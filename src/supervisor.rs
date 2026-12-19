@@ -10,6 +10,7 @@ use crate::config::Server;
 use crate::irc::Message;
 use crate::status::{ChanState, ConnState, ServerStatus};
 use anyhow::{Result, bail};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -45,6 +46,8 @@ pub struct ServerHandle {
     events: broadcast::Sender<Message>,
     status: watch::Receiver<ServerStatus>,
     search_lock: Arc<tokio::sync::Mutex<()>>,
+    /// One lock per bot nick (lower case): a bot serves one transfer per user at a time.
+    bot_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     _guard: Arc<AbortOnDrop>,
 }
 
@@ -57,6 +60,18 @@ impl ServerHandle {
     /// search collects replies nobody else may send a query on this connection.
     pub async fn lock_search(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.search_lock).lock_owned().await
+    }
+
+    /// The lock that serializes downloads from the same bot (two concurrent requests would
+    /// confuse the bot's queue and the DCC offers). Hold the owned guard until the transfer is over.
+    pub fn bot_lock(&self, bot: &str) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            self.bot_locks
+                .lock()
+                .unwrap()
+                .entry(bot.to_ascii_lowercase())
+                .or_default(),
+        )
     }
 
     pub fn watch_status(&self) -> watch::Receiver<ServerStatus> {
@@ -125,6 +140,7 @@ pub fn spawn(server: Server, accounts: Arc<Mutex<AccountStore>>) -> ServerHandle
         events,
         status: status_rx,
         search_lock: Arc::default(),
+        bot_locks: Arc::default(),
         _guard: Arc::new(AbortOnDrop(task.abort_handle())),
     }
 }

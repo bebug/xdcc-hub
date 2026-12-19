@@ -35,3 +35,17 @@ test('Many results: scrollable table with sticky header, text filter, shown-coun
   await filter.fill('');
   await expect(page.getByText('Showing 80 of 80')).toBeVisible();
 });
+
+test('Two downloads from the same bot started at once both finish (serialized per bot)', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('searchbox', { name: 'Search' }).fill('bulk');
+  await page.getByRole('button', { name: 'Search' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'results' })).toContainText('Search finished: 80 results', { timeout: 20_000 });
+  const table = page.getByRole('table', { name: 'Search results' });
+  await table.getByRole('row', { name: /Bulk\.Item\.001/ }).getByRole('button', { name: /^Download/ }).click();
+  await table.getByRole('row', { name: /Bulk\.Item\.002/ }).getByRole('button', { name: /^Download/ }).click();
+  const groups = page.getByRole('group', { name: /^Download \d+$/ });
+  await expect(groups).toHaveCount(2);
+  await expect(groups.nth(0)).toContainText('done', { timeout: 30_000 });
+  await expect(groups.nth(1)).toContainText('done', { timeout: 30_000 });
+});

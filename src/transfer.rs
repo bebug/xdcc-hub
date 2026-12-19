@@ -10,6 +10,7 @@ use crate::status::ConnState;
 use crate::supervisor::ServerHandle;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{mpsc, watch};
@@ -64,6 +65,18 @@ pub async fn fetch_pack(
     notes: &mpsc::UnboundedSender<String>,
     passive: &PassiveCfg,
 ) -> Result<PathBuf> {
+    // One transfer per bot at a time; released when this function returns (done, failed, cancelled).
+    let lock = h.bot_lock(bot);
+    let _bot_guard = match Arc::clone(&lock).try_lock_owned() {
+        Ok(g) => g,
+        Err(_) => {
+            tracing::info!(%bot, "waiting for an earlier download from this bot");
+            let _ = notes.send(format!("waiting for another download from {bot} to finish"));
+            let g = lock.lock_owned().await;
+            let _ = notes.send("request sent, waiting for the bot".to_string());
+            g
+        }
+    };
     let status = h.wait_settled(Duration::from_secs(10)).await;
     if status.state != ConnState::Connected {
         bail!(
@@ -477,6 +490,119 @@ pub(crate) mod tests {
                 0xCB007105u32
             )
         );
+    }
+
+    /// Fake IRC server + bot that logs "req N" when a pack is requested and "end N" when its DCC
+    /// connection is closed by the client (= transfer finished).
+    async fn serial_bot(log: Arc<std::sync::Mutex<Vec<String>>>) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            while let Some(line) = r.next_line().await.unwrap() {
+                if line.starts_with("NICK") {
+                    w.write_all(b":s 001 me :hi\r\n").await.unwrap();
+                } else if line == "JOIN #a" {
+                    w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
+                } else if let Some(n) = line
+                    .to_ascii_lowercase()
+                    .strip_prefix("privmsg bot :xdcc send #")
+                    .map(str::to_string)
+                {
+                    log.lock().unwrap().push(format!("req {n}"));
+                    let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let dport = dl.local_addr().unwrap().port();
+                    let (lg, n2) = (Arc::clone(&log), n.clone());
+                    tokio::spawn(async move {
+                        let (mut s, _) = dl.accept().await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(400)).await; // a slow transfer
+                        s.write_all(&[7u8; 3000]).await.unwrap();
+                        let mut b = [0u8; 64];
+                        while tokio::io::AsyncReadExt::read(&mut s, &mut b)
+                            .await
+                            .unwrap_or(0)
+                            > 0
+                        {}
+                        lg.lock().unwrap().push(format!("end {n2}"));
+                    });
+                    let offer = format!(
+                        ":Bot!b@h PRIVMSG me :\x01DCC SEND f{n}.bin 2130706433 {dport} 3000\x01\r\n"
+                    );
+                    w.write_all(offer.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn downloads_from_the_same_bot_run_one_after_another() {
+        let log: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let port = serial_bot(Arc::clone(&log)).await;
+        let hub = Hub::start(&[server_json(port, "me", &["#a"])], &no_accounts());
+        let h = hub.get("t").unwrap().clone();
+        let dir = std::env::temp_dir().join(format!("xh-serial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = |pack: u32, bot: &'static str| {
+            let (h, dir) = (h.clone(), dir.clone());
+            tokio::spawn(async move {
+                let (tx, _rx) = watch::channel(Progress::default());
+                let (ntx, mut nrx) = mpsc::unbounded_channel();
+                let r = fetch_pack(
+                    &h,
+                    bot,
+                    pack,
+                    &dir,
+                    Duration::from_secs(10),
+                    &tx,
+                    &ntx,
+                    &no_passive(),
+                )
+                .await;
+                let mut notes = vec![];
+                while let Ok(n) = nrx.try_recv() {
+                    notes.push(n);
+                }
+                (r.map(|_| ()), notes)
+            })
+        };
+        // same bot, different spelling of its nick: still one lock
+        let a = run(1, "Bot");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let b = run(2, "bot");
+        let (ra, na) = a.await.unwrap();
+        let (rb, nb) = b.await.unwrap();
+        ra.unwrap();
+        rb.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await; // let the fake bot log the last close
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["req 1", "end 1", "req 2", "end 2"]
+        );
+        assert!(na.is_empty(), "first download never waits: {na:?}");
+        assert!(nb[0].contains("waiting for another download"), "{nb:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bot_locks_are_per_bot_and_survive_cancelled_waiters() {
+        let hub = Hub::start(&[server_json(1, "me", &["#a"])], &no_accounts());
+        let h = hub.get("t").unwrap();
+        assert!(Arc::ptr_eq(&h.bot_lock("Bot"), &h.bot_lock("bOT")));
+        assert!(!Arc::ptr_eq(&h.bot_lock("Bot"), &h.bot_lock("Other")));
+        // a waiter that is aborted (= download cancelled) must not keep or steal the lock
+        let held = h.bot_lock("Bot").lock_owned().await;
+        let l = h.bot_lock("Bot");
+        let waiter = tokio::spawn(async move {
+            let _g = l.lock_owned().await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waiter.abort();
+        let _ = waiter.await;
+        drop(held);
+        assert!(h.bot_lock("Bot").try_lock_owned().is_ok());
     }
 
     /// Needs the local testbed on :6667 (`cargo test -- --ignored --test-threads=1`):
