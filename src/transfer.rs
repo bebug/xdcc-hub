@@ -2,17 +2,54 @@
 
 use crate::dcc::{DccSend, Progress, ctcp_payload, download, parse_dcc_send};
 use crate::irc::Message;
+use crate::search::strip_formatting;
 use crate::status::ConnState;
 use crate::supervisor::ServerHandle;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout_at};
+
+/// What a bot's text message tells us while we wait for its DCC offer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BotNote {
+    /// "You have been queued, position 3" and friends: keep waiting.
+    Queued,
+    /// "Invalid pack number", "denied", ...: no point in waiting.
+    Refused,
+}
+
+/// Classify a bot message (English keywords; IRC colour codes are ignored).
+pub fn classify_note(text: &str) -> Option<BotNote> {
+    let t = strip_formatting(text).to_lowercase();
+    const REFUSED: &[&str] = &[
+        "invalid pack",
+        "unknown pack",
+        "no such pack",
+        "pack does not exist",
+        "denied",
+        "not authorized",
+        "not authorised",
+        "banned",
+        "blacklisted",
+    ];
+    const QUEUED: &[&str] = &["queue", "position", "slot", "waiting", "in line", "wait "];
+    if REFUSED.iter().any(|w| t.contains(w)) {
+        return Some(BotNote::Refused);
+    }
+    QUEUED
+        .iter()
+        .any(|w| t.contains(w))
+        .then_some(BotNote::Queued)
+}
 
 /// Send `xdcc send #pack` to `bot`, wait up to `offer_wait` for its DCC SEND offer and download
 /// the file into `dir`. Uses the server's persistent connection (no new IRC login per download).
+///
+/// While waiting, queue messages of the bot are forwarded to `notes` (for the UI). A clear
+/// refusal by the bot ends the wait with an error.
 pub async fn fetch_pack(
     h: &ServerHandle,
     bot: &str,
@@ -20,6 +57,7 @@ pub async fn fetch_pack(
     dir: &Path,
     offer_wait: Duration,
     progress: &watch::Sender<Progress>,
+    notes: &mpsc::UnboundedSender<String>,
 ) -> Result<PathBuf> {
     let status = h.wait_settled(Duration::from_secs(10)).await;
     if status.state != ConnState::Connected {
@@ -28,10 +66,11 @@ pub async fn fetch_pack(
             status.error.as_deref().unwrap_or("connecting")
         );
     }
+    let me = status.nick.clone().unwrap_or_default();
     let mut rx = h.subscribe(); // before the request, so the offer cannot be missed
     let cmd = format!("xdcc send #{pack}");
     h.send(Message::new("PRIVMSG", &[bot, &cmd])).await?;
-    let offer = wait_for_offer(&mut rx, bot, offer_wait).await?;
+    let offer = wait_for_offer(&mut rx, bot, &me, offer_wait, notes).await?;
     tracing::info!(file = %offer.filename, size = offer.size, "DCC offer");
     download(&offer, dir, progress).await
 }
@@ -39,12 +78,17 @@ pub async fn fetch_pack(
 async fn wait_for_offer(
     rx: &mut broadcast::Receiver<Message>,
     bot: &str,
+    me: &str,
     wait: Duration,
+    notes: &mpsc::UnboundedSender<String>,
 ) -> Result<DccSend> {
     let deadline = Instant::now() + wait;
     loop {
         let m = match timeout_at(deadline, rx.recv()).await {
-            Err(_) => bail!("no DCC offer before timeout"),
+            Err(_) => bail!(
+                "no DCC offer from {bot} within {} min",
+                (wait.as_secs() / 60).max(1)
+            ),
             Ok(Err(RecvError::Lagged(_))) => continue,
             Ok(Err(RecvError::Closed)) => {
                 return Err(anyhow::anyhow!("connection task stopped"))
@@ -52,25 +96,194 @@ async fn wait_for_offer(
             }
             Ok(Ok(m)) => m,
         };
-        if m.command != "PRIVMSG" || !m.nick().is_some_and(|n| n.eq_ignore_ascii_case(bot)) {
+        if (m.command != "PRIVMSG" && m.command != "NOTICE")
+            || !m.nick().is_some_and(|n| n.eq_ignore_ascii_case(bot))
+        {
             continue;
         }
-        if let Some(offer) = m
-            .params
-            .get(1)
-            .and_then(|t| ctcp_payload(t))
-            .and_then(parse_dcc_send)
-        {
+        let Some(text) = m.params.get(1) else {
+            continue;
+        };
+        if let Some(offer) = ctcp_payload(text).and_then(parse_dcc_send) {
             return Ok(offer);
+        }
+        // plain text: only what the bot says to US (not channel chatter)
+        if !m.params.first().is_some_and(|t| t.eq_ignore_ascii_case(me)) {
+            continue;
+        }
+        match classify_note(text) {
+            Some(BotNote::Queued) => {
+                let _ = notes.send(strip_formatting(text).trim().to_string());
+            }
+            Some(BotNote::Refused) => bail!("{bot}: {}", strip_formatting(text).trim()),
+            None => {}
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::supervisor::{Hub, tests::no_accounts};
+    use crate::supervisor::{Hub, tests::no_accounts, tests::server_json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn classify_bot_messages() {
+        use BotNote::*;
+        assert_eq!(
+            classify_note("** You have been queued for pack #5, position 3 of 7"),
+            Some(Queued)
+        );
+        assert_eq!(
+            classify_note("\x02All slots full\x02, added you to the main queue"),
+            Some(Queued)
+        );
+        assert_eq!(
+            classify_note("** Invalid pack number, try again"),
+            Some(Refused)
+        );
+        assert_eq!(
+            classify_note("Request denied: you are banned"),
+            Some(Refused)
+        );
+        assert_eq!(
+            classify_note("Queue is full, request denied"),
+            Some(Refused)
+        ); // refusal wins
+        assert_eq!(classify_note("hello there"), None);
+        assert_eq!(classify_note("Sending you pack #1"), None);
+    }
+
+    /// Fake IRC server + fake bot: after "xdcc send #1" the bot first says it queued us, then
+    /// (after a pause) offers the file via DCC SEND on a local data socket.
+    pub(crate) async fn fake_bot(refuse: bool) -> (u16, Vec<u8>) {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dport = dl.local_addr().unwrap().port();
+        let d2 = data.clone();
+        tokio::spawn(async move {
+            let (mut s, _) = dl.accept().await.unwrap();
+            s.write_all(&d2).await.unwrap();
+            let mut ack = [0u8; 4];
+            let _ = tokio::io::AsyncReadExt::read(&mut s, &mut ack).await;
+        });
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let size = data.len();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            while let Some(line) = r.next_line().await.unwrap() {
+                if line.starts_with("NICK") {
+                    w.write_all(b":s 001 me :hi\r\n").await.unwrap();
+                } else if line == "JOIN #a" {
+                    w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
+                } else if line == "PRIVMSG Bot :xdcc send #1" {
+                    if refuse {
+                        w.write_all(b":Bot!b@h NOTICE me :** Invalid pack number\r\n")
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    w.write_all(b":Bot!b@h NOTICE me :You have been queued, position 2\r\n")
+                        .await
+                        .unwrap();
+                    // chatter in the channel must not count as a note
+                    w.write_all(b":Bot!b@h PRIVMSG #a :queue is long today\r\n")
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let offer = format!(
+                        ":Bot!b@h PRIVMSG me :\x01DCC SEND file.bin 2130706433 {dport} {size}\x01\r\n"
+                    );
+                    w.write_all(offer.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        (port, data)
+    }
+
+    #[tokio::test]
+    async fn waits_in_the_bot_queue_reports_notes_then_downloads() {
+        let (port, data) = fake_bot(false).await;
+        let hub = Hub::start(&[server_json(port, "me", &["#a"])], &no_accounts());
+        let h = hub.get("t").unwrap();
+        let dir = std::env::temp_dir().join(format!("xh-q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, _rx) = watch::channel(Progress::default());
+        let (ntx, mut nrx) = mpsc::unbounded_channel();
+        // much longer than the bot's delay: we must be waiting, not timing out
+        let p = fetch_pack(h, "Bot", 1, &dir, Duration::from_secs(10), &tx, &ntx)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), data);
+        let note = nrx.try_recv().expect("queue note forwarded");
+        assert!(note.contains("position 2"), "{note}");
+        assert!(
+            nrx.try_recv().is_err(),
+            "channel chatter must not become a note"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refusal_by_the_bot_fails_fast_with_its_message() {
+        let (port, _) = fake_bot(true).await;
+        let hub = Hub::start(&[server_json(port, "me", &["#a"])], &no_accounts());
+        let h = hub.get("t").unwrap();
+        let (tx, _rx) = watch::channel(Progress::default());
+        let (ntx, _nrx) = mpsc::unbounded_channel();
+        let t = std::time::Instant::now();
+        let e = fetch_pack(
+            h,
+            "Bot",
+            1,
+            &std::env::temp_dir().join("xh-refused"),
+            Duration::from_secs(60),
+            &tx,
+            &ntx,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("Invalid pack"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn no_offer_times_out_with_a_clear_message() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            while let Some(line) = r.next_line().await.unwrap() {
+                if line.starts_with("NICK") {
+                    w.write_all(b":s 001 me :hi\r\n").await.unwrap();
+                } else if line == "JOIN #a" {
+                    w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
+                }
+            }
+        });
+        let hub = Hub::start(&[server_json(port, "me", &["#a"])], &no_accounts());
+        let (tx, _rx) = watch::channel(Progress::default());
+        let (ntx, _nrx) = mpsc::unbounded_channel();
+        let e = fetch_pack(
+            hub.get("t").unwrap(),
+            "Bot",
+            1,
+            &std::env::temp_dir().join("xh-timeout"),
+            Duration::from_millis(400),
+            &tx,
+            &ntx,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("no DCC offer"), "{e}");
+    }
 
     /// Needs the local testbed on :6667 (`cargo test -- --ignored --test-threads=1`):
     /// downloads MusicBot pack 2 (4 MB) twice over the SAME connection.
@@ -87,7 +300,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         for _ in 0..2 {
             let (tx, rx) = watch::channel(Progress::default());
-            let p = fetch_pack(h, "MusicBot", 2, &dir, Duration::from_secs(10), &tx)
+            let (ntx, _nrx) = mpsc::unbounded_channel();
+            let p = fetch_pack(h, "MusicBot", 2, &dir, Duration::from_secs(10), &tx, &ntx)
                 .await
                 .unwrap();
             assert_eq!(std::fs::metadata(&p).unwrap().len(), 4_000_000);

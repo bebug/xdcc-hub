@@ -26,6 +26,8 @@ use tokio::sync::{broadcast, watch};
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Running,
+    /// The bot put us in its queue; waiting for the DCC offer (see `note`).
+    Queued,
     Done,
     Failed,
     Cancelled,
@@ -43,6 +45,8 @@ pub struct DownloadInfo {
     pub total: u64,
     pub file: Option<String>,
     pub error: Option<String>,
+    /// Last queue message of the bot while `status == queued`.
+    pub note: Option<String>,
     /// Browser window (client id) that started the download; never sent to clients.
     #[serde(skip_serializing)]
     pub owner: String,
@@ -302,6 +306,7 @@ impl AppState {
             total: 0,
             file: None,
             error: None,
+            note: None,
             owner,
         };
         self.downloads.lock().unwrap().insert(id, info.clone());
@@ -312,8 +317,21 @@ impl AppState {
             let (tx, mut rx) = watch::channel(Progress::default());
             let dir = std::path::PathBuf::from(&st.cfg.download_dir);
             let offer_wait = st.offer_wait;
+            let (ntx, mut nrx) = tokio::sync::mpsc::unbounded_channel::<String>();
             let fetch = tokio::spawn(async move {
-                fetch_pack(&handle, &bot, pack, &dir, offer_wait, &tx).await
+                fetch_pack(&handle, &bot, pack, &dir, offer_wait, &tx, &ntx).await
+            });
+            // queue messages of the bot ("position 3 of 7") -> status "queued" + note
+            let st_notes = st.clone();
+            tokio::spawn(async move {
+                while let Some(n) = nrx.recv().await {
+                    st_notes.update(id, |d| {
+                        if matches!(d.status, Status::Running | Status::Queued) {
+                            d.status = Status::Queued;
+                            d.note = Some(n);
+                        }
+                    });
+                }
             });
             st.aborts.lock().unwrap().insert(id, fetch.abort_handle());
             while rx.changed().await.is_ok() {
@@ -321,12 +339,16 @@ impl AppState {
                 st.update(id, |d| {
                     d.received = p.received;
                     d.total = p.total;
+                    if d.status == Status::Queued {
+                        d.status = Status::Running; // the offer arrived, data flows
+                        d.note = None;
+                    }
                 });
             }
             let res = fetch.await;
             st.aborts.lock().unwrap().remove(&id);
             st.update(id, |d| {
-                if d.status != Status::Running {
+                if !matches!(d.status, Status::Running | Status::Queued) {
                     return; // e.g. already cancelled
                 }
                 match res {
@@ -358,7 +380,9 @@ impl AppState {
             let map = self.downloads.lock().unwrap();
             match map.get(&id) {
                 None => return Err(true),
-                Some(d) if d.status != Status::Running => return Err(false),
+                Some(d) if !matches!(d.status, Status::Running | Status::Queued) => {
+                    return Err(false);
+                }
                 Some(_) => {}
             }
         }
@@ -707,6 +731,7 @@ mod tests {
             total: 0,
             file,
             error: None,
+            note: None,
             owner: "testclient1".into(),
         };
         {
@@ -811,6 +836,7 @@ mod tests {
             total: 100,
             file: None,
             error: None,
+            note: None,
             owner: "testclient1".into(),
         };
         st.downloads.lock().unwrap().insert(1, mk(1, 10));
@@ -849,6 +875,7 @@ mod tests {
             total: 0,
             file: None,
             error: None,
+            note: None,
             owner: "testclient1".into(),
         };
         {
@@ -900,6 +927,7 @@ mod tests {
                 total: 6,
                 file: Some(p.display().to_string()),
                 error: None,
+                note: None,
                 owner: "windowAAAA".into(),
             },
         );
@@ -1080,6 +1108,66 @@ mod tests {
         assert!(String::from_utf8_lossy(&got_a).contains("event: search"));
         let got_b = tokio::time::timeout(std::time::Duration::from_millis(300), b.next()).await;
         assert!(got_b.is_err(), "window B received A's search event");
+    }
+
+    /// Bot queues us first, then offers the file: the download shows `queued` + the bot's
+    /// message, switches to `running`/`done`, and the file is identical to what the bot sent.
+    #[tokio::test]
+    async fn download_shows_bot_queue_then_completes() {
+        let (port, data) = crate::transfer::tests::fake_bot(false).await;
+        let dir = std::env::temp_dir().join(format!("xh-apiq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = AppState::new(Config {
+            download_dir: dir.display().to_string(),
+            servers: vec![crate::supervisor::tests::server_json(port, "me", &["#a"])],
+            search: Default::default(),
+            download: Default::default(),
+        });
+        let (s, b) = {
+            let r = router(st.clone())
+                .oneshot(
+                    Request::post("/api/downloads")
+                        .header("content-type", "application/json")
+                        .header("x-client-id", "testclient1")
+                        .body(Body::from(r#"{"server":"t","bot":"Bot","pack":1}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let s = r.status();
+            (
+                s,
+                axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap(),
+            )
+        };
+        assert_eq!(s, StatusCode::ACCEPTED, "{b:?}");
+        let id = serde_json::from_slice::<serde_json::Value>(&b).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let (mut saw_queued, mut done) = (false, false);
+        for _ in 0..200 {
+            let (_, body) = get_req(router(st.clone()), &format!("/api/downloads/{id}")).await;
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            match v["status"].as_str().unwrap() {
+                "queued" => {
+                    saw_queued = true;
+                    assert!(v["note"].as_str().unwrap().contains("position 2"), "{v}");
+                }
+                "done" => {
+                    done = true;
+                    break;
+                }
+                "failed" => panic!("failed: {v}"),
+                _ => {}
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(saw_queued, "never saw status queued");
+        assert!(done, "never finished");
+        let (_, b) = get_req(router(st.clone()), &format!("/api/downloads/{id}")).await;
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(std::fs::read(v["file"].as_str().unwrap()).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
