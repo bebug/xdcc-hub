@@ -1,6 +1,19 @@
 <script>
   import { onMount } from 'svelte';
-  import { pct, parseDownloadEvent, applyEvent, newestFirst } from '../lib/format.js';
+  import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, chipKey, chipCounts, filterSort } from '../lib/format.js';
+
+  let searched = $state(false);
+  let lastQuery = $state('');
+  let active = $state(new Set());
+  let sort = $state('name');
+  const chips = $derived(chipCounts(results));
+  const visible = $derived(filterSort(results, active, sort));
+
+  function toggleChip(key) {
+    const s = new Set(active);
+    if (s.has(key)) s.delete(key); else s.add(key);
+    active = s;
+  }
 
   let q = $state('');
   let results = $state([]);
@@ -17,6 +30,9 @@
       const r = await fetch('/api/search?q=' + encodeURIComponent(q));
       if (!r.ok) throw new Error(await r.text());
       results = (await r.json()).results;
+      lastQuery = q.trim();
+      searched = true;
+      active = new Set();
     } catch (err) {
       error = String(err);
     } finally {
@@ -84,22 +100,43 @@
 <main>
   {#if error}<p class="err" role="alert">{error}</p>{/if}
 
-  {#if results.length}
+  {#if searching}
+    <div class="skeleton" aria-hidden="true"><i></i><i></i><i></i></div>
+  {:else if searched && !results.length}
+    <p class="empty">Keine Treffer für «{lastQuery}».</p>
+  {:else if results.length}
+    <div class="toolbar">
+      <div class="chips" role="group" aria-label="Filter">
+        {#each chips as c (c.key)}
+          <button type="button" class="chip" aria-pressed={active.has(c.key)} onclick={() => toggleChip(c.key)}>
+            {c.key} <span class="count">{c.count}</span>
+          </button>
+        {/each}
+      </div>
+      <label class="sort">Sortierung
+        <select bind:value={sort}>
+          <option value="name">Name</option>
+          <option value="size">Grösse</option>
+        </select>
+      </label>
+    </div>
     <table>
       <caption>Suchergebnisse</caption>
       <thead>
         <tr>
-          <th scope="col">Name</th><th scope="col">Grösse</th><th scope="col">Bot</th>
+          <th scope="col"><span class="sr">Typ</span></th><th scope="col">Name</th><th scope="col">Grösse</th><th scope="col">Bot</th>
           <th scope="col">Pack</th><th scope="col">Channel</th><th scope="col">Aktion</th>
         </tr>
       </thead>
       <tbody>
-        {#each results as hit}
+        {#each visible as hit (chipKey(hit) + hit.bot + hit.pack)}
           <tr>
-            <td>{hit.name}</td><td>{hit.size}</td><td>{hit.bot}</td>
-            <td>#{hit.pack}</td><td>{hit.server}/{hit.channel}</td>
+            <td aria-hidden="true">{typeIcon(hit.name)}</td>
+            <td class="name">{hit.name}</td><td><span class="badge">{hit.size}</span></td>
+            <td><span class="tag">{hit.bot}</span></td>
+            <td class="mono">#{hit.pack}</td><td><span class="tag">{hit.server}/{hit.channel}</span></td>
             <td>
-              <button type="button" onclick={() => download(hit)} aria-label={`Download ${hit.name}`}>Download</button>
+              <button type="button" class="primary" onclick={() => download(hit)} aria-label={`Download ${hit.name}`}>Download</button>
             </td>
           </tr>
         {/each}
@@ -140,5 +177,21 @@
   th { color: var(--muted); font-weight: 600; }
   .dl { margin: 0.4rem 0; padding: 0.5rem 0.75rem; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); }
   .err { color: var(--err); }
+  .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
+  .chips { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+  .chip { border-radius: 999px; padding: 0.25rem 0.75rem; font-size: 0.9rem; }
+  .chip[aria-pressed='true'] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .count { opacity: 0.8; font-family: var(--mono); margin-left: 0.25rem; }
+  .sort { color: var(--muted); font-size: 0.9rem; display: flex; gap: 0.5rem; align-items: center; }
+  select { font: inherit; color: var(--text); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.25rem 0.5rem; }
+  .name { word-break: break-all; }
+  .mono { font-family: var(--mono); color: var(--muted); }
+  .badge { font-family: var(--mono); font-size: 0.85rem; padding: 0.1rem 0.45rem; border-radius: 6px; background: var(--card); border: 1px solid var(--border); white-space: nowrap; }
+  .tag { font-size: 0.85rem; color: var(--accent); white-space: nowrap; }
+  tbody tr:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+  .empty { color: var(--muted); text-align: center; padding: 3rem 0; }
+  .skeleton { display: grid; gap: 0.6rem; margin-top: 1rem; }
+  .skeleton i { display: block; height: 2.2rem; border-radius: var(--radius); background: var(--card); animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: 0.4; } }
   @media (max-width: 40rem) { .bar { flex-wrap: wrap; } form { order: 3; flex-basis: 100%; } }
 </style>

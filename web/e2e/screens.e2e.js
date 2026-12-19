@@ -22,3 +22,21 @@ test('Taste "/" fokussiert die Suche', async ({ page }) => {
     await expect(page.getByRole('searchbox', { name: 'Suche' })).toBeFocused({ timeout: 500 });
   }).toPass();
 });
+
+test('Filter-Chip blendet Treffer aus', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('searchbox', { name: 'Suche' }).fill('big');
+  await page.getByRole('button', { name: 'Suchen' }).click();
+  const table = page.getByRole('table', { name: 'Suchergebnisse' });
+  await expect(table.getByRole('row', { name: /local\/#music/ })).toBeVisible();
+  await page.getByRole('button', { name: /^local\/#movies/ }).click();
+  await expect(table.getByRole('row', { name: /local\/#music/ })).toHaveCount(0);
+  await expect(table.getByRole('row', { name: /local\/#movies/ })).toBeVisible();
+});
+
+test('Leere Suche zeigt Empty-State', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('searchbox', { name: 'Suche' }).fill('zzzznotfound');
+  await page.getByRole('button', { name: 'Suchen' }).click();
+  await expect(page.getByText(/Keine Treffer/)).toBeVisible();
+});
