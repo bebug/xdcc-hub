@@ -3,7 +3,7 @@
 use crate::accounts::AccountStore;
 use crate::config::Config;
 use crate::dcc::Progress;
-use crate::livesearch::search_all;
+use crate::livesearch::{ServerFailure, Timing, search_all, search_all_stream};
 use crate::search::SearchResult;
 use crate::status::ServerStatus;
 use crate::supervisor::Hub;
@@ -48,6 +48,41 @@ pub struct DownloadInfo {
     pub owner: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchState {
+    Running,
+    Done,
+}
+
+/// A live search job (results arrive over time).
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchInfo {
+    pub id: u64,
+    pub query: String,
+    pub state: SearchState,
+    pub results: Vec<SearchResult>,
+    /// Servers that could not be searched (not connected, no channel joined, ...).
+    pub errors: Vec<ServerFailure>,
+    #[serde(skip_serializing)]
+    pub owner: String,
+}
+
+/// SSE payload `search`: what changed in one search job.
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchEvent {
+    pub id: u64,
+    pub query: String,
+    pub state: SearchState,
+    pub added: Vec<SearchResult>,
+    pub errors: Vec<ServerFailure>,
+    #[serde(skip_serializing)]
+    pub owner: String,
+}
+
+/// Finished searches kept in memory (oldest finished ones are dropped first).
+const KEEP_SEARCHES: usize = 100;
+
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<Config>,
@@ -57,6 +92,9 @@ pub struct AppState {
     next_id: Arc<AtomicU64>,
     aborts: Arc<Mutex<BTreeMap<u64, tokio::task::AbortHandle>>>,
     pub events: broadcast::Sender<DownloadInfo>,
+    searches: Arc<Mutex<BTreeMap<u64, SearchInfo>>>,
+    next_search_id: Arc<AtomicU64>,
+    search_events: broadcast::Sender<SearchEvent>,
     pub hub: Hub,
     status_events: broadcast::Sender<ServerStatus>,
 }
@@ -129,9 +167,109 @@ impl AppState {
             next_id: Arc::new(AtomicU64::new(1)),
             aborts: Arc::default(),
             events: broadcast::channel(256).0,
+            searches: Arc::default(),
+            next_search_id: Arc::new(AtomicU64::new(1)),
+            search_events: broadcast::channel(512).0,
             hub,
             status_events,
         }
+    }
+
+    fn emit_search(&self, id: u64, added: Vec<SearchResult>) {
+        let map = self.searches.lock().unwrap();
+        if let Some(j) = map.get(&id) {
+            let _ = self.search_events.send(SearchEvent {
+                id,
+                query: j.query.clone(),
+                state: j.state,
+                added,
+                errors: j.errors.clone(),
+                owner: j.owner.clone(),
+            });
+        }
+    }
+
+    /// Start a live search. `Err(max)` = queue full (refused immediately, nothing is queued).
+    fn start_search(&self, owner: String, query: String) -> Result<SearchInfo, usize> {
+        let max = self.cfg.search.max_queued;
+        let info = {
+            let mut map = self.searches.lock().unwrap();
+            let active = map
+                .values()
+                .filter(|j| j.state == SearchState::Running)
+                .count();
+            if active >= max {
+                return Err(max);
+            }
+            let id = self.next_search_id.fetch_add(1, Ordering::SeqCst);
+            let info = SearchInfo {
+                id,
+                query: query.clone(),
+                state: SearchState::Running,
+                results: vec![],
+                errors: vec![],
+                owner,
+            };
+            map.insert(id, info.clone());
+            // drop the oldest finished searches beyond the cap
+            while map.len() > KEEP_SEARCHES {
+                let Some(old) = map
+                    .iter()
+                    .find(|(_, j)| j.state == SearchState::Done)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                map.remove(&old);
+            }
+            info
+        };
+        self.emit_search(info.id, vec![]);
+
+        let st = self.clone();
+        let id = info.id;
+        tokio::spawn(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (ftx, mut frx) = tokio::sync::mpsc::unbounded_channel();
+            let (hub, servers) = (st.hub.clone(), st.cfg.servers.clone());
+            let timing = Timing::from(&st.cfg.search);
+            tokio::spawn(async move {
+                search_all_stream(&hub, &servers, &query, timing, &tx, &ftx).await;
+                // tx/ftx are dropped here, which ends the loop below
+            });
+            let (mut results_open, mut fails_open) = (true, true);
+            while results_open || fails_open {
+                tokio::select! {
+                    r = rx.recv(), if results_open => match r {
+                        Some(r) => {
+                            if let Some(j) = st.searches.lock().unwrap().get_mut(&id) {
+                                // same bot+pack may arrive from two servers' channels: keep one
+                                if j.results.iter().any(|x| x.server == r.server && x.bot == r.bot && x.pack == r.pack) {
+                                    continue;
+                                }
+                                j.results.push(r.clone());
+                            }
+                            st.emit_search(id, vec![r]);
+                        }
+                        None => results_open = false,
+                    },
+                    f = frx.recv(), if fails_open => match f {
+                        Some(f) => {
+                            if let Some(j) = st.searches.lock().unwrap().get_mut(&id) {
+                                j.errors.push(f);
+                            }
+                            st.emit_search(id, vec![]);
+                        }
+                        None => fails_open = false,
+                    },
+                }
+            }
+            if let Some(j) = st.searches.lock().unwrap().get_mut(&id) {
+                j.state = SearchState::Done;
+            }
+            st.emit_search(id, vec![]);
+        });
+        Ok(info)
     }
 
     /// Mutate a download entry and broadcast the new state.
@@ -235,6 +373,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/search", get(search))
+        .route("/api/searches", post(create_search))
+        .route("/api/searches/{id}", get(get_search))
         .route("/api/downloads", get(list_downloads).post(create_download))
         .route("/api/downloads/{id}", get(get_download))
         .route("/api/downloads/{id}/file", get(download_file))
@@ -275,6 +415,56 @@ async fn search(
     Ok(Json(SearchResponse { query: q, results }))
 }
 
+#[derive(Deserialize)]
+struct NewSearch {
+    q: String,
+}
+
+async fn create_search(
+    State(st): State<AppState>,
+    Query(cq): Query<ClientQuery>,
+    headers: HeaderMap,
+    Json(req): Json<NewSearch>,
+) -> Result<(StatusCode, Json<SearchInfo>), (StatusCode, String)> {
+    let owner = client_id(&headers, &cq).map_err(|(c, m)| (c, m.to_string()))?;
+    let q = req.q.trim().to_string();
+    if q.is_empty() || q.chars().any(char::is_control) {
+        return Err((StatusCode::BAD_REQUEST, "invalid query".into()));
+    }
+    st.start_search(owner, q)
+        .map(|i| (StatusCode::ACCEPTED, Json(i)))
+        .map_err(|max| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("search queue full ({max} searches running or waiting), try again later"),
+            )
+        })
+}
+
+async fn get_search(
+    State(st): State<AppState>,
+    Path(id): Path<u64>,
+    Query(cq): Query<ClientQuery>,
+    headers: HeaderMap,
+) -> Result<Json<SearchInfo>, (StatusCode, &'static str)> {
+    let owner = client_id(&headers, &cq)?;
+    st.searches
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|j| j.owner == owner)
+        .cloned()
+        .map(Json)
+        .ok_or((StatusCode::NOT_FOUND, "unknown search"))
+}
+
+fn search_event(e: &SearchEvent) -> Result<Event, Infallible> {
+    Ok(Event::default()
+        .event("search")
+        .json_data(e)
+        .unwrap_or_else(|_| Event::default().comment("serialize error")))
+}
+
 fn status_event(s: &ServerStatus) -> Result<Event, Infallible> {
     Ok(Event::default()
         .event("status")
@@ -304,6 +494,7 @@ async fn events(
     // Subscribe before taking the snapshot so no update is lost.
     let rx = st.events.subscribe();
     let status_rx = st.status_events.subscribe();
+    let search_rx = st.search_events.subscribe();
     let snapshot: Vec<DownloadInfo> = st
         .downloads
         .lock()
@@ -313,13 +504,45 @@ async fn events(
         .cloned()
         .collect();
     let statuses = st.hub.statuses();
+    // the window's latest searches (so a reload shows the running/finished search again)
+    let search_snapshot: Vec<SearchEvent> = {
+        let map = st.searches.lock().unwrap();
+        let mut mine: Vec<&SearchInfo> = map.values().filter(|j| j.owner == owner).collect();
+        let skip = mine.len().saturating_sub(5);
+        mine.drain(..skip);
+        mine.into_iter()
+            .map(|j| SearchEvent {
+                id: j.id,
+                query: j.query.clone(),
+                state: j.state,
+                added: j.results.clone(),
+                errors: j.errors.clone(),
+                owner: j.owner.clone(),
+            })
+            .collect()
+    };
     let first = futures_util::stream::iter(
         statuses
             .iter()
             .map(status_event)
             .chain(snapshot.iter().map(to_event))
+            .chain(search_snapshot.iter().map(search_event))
             .collect::<Vec<_>>(),
     );
+    let owner_s = owner.clone();
+    let search_live = futures_util::stream::unfold(search_rx, move |mut rx| {
+        let owner = owner_s.clone();
+        async move {
+            loop {
+                match rx.recv().await {
+                    Ok(e) if e.owner != owner => continue, // another window's search
+                    Ok(e) => return Some((search_event(&e), rx)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        }
+    });
     let status_live = futures_util::stream::unfold(status_rx, move |mut rx| async move {
         loop {
             match rx.recv().await {
@@ -342,10 +565,11 @@ async fn events(
             }
         }
     });
-    Ok(
-        Sse::new(first.chain(futures_util::stream::select(live, status_live)))
-            .keep_alive(KeepAlive::default()),
-    )
+    Ok(Sse::new(first.chain(futures_util::stream::select(
+        futures_util::stream::select(live, status_live),
+        search_live,
+    )))
+    .keep_alive(KeepAlive::default()))
 }
 
 #[derive(Deserialize)]
@@ -743,6 +967,117 @@ mod tests {
         let st = r.status();
         let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
         (st, String::from_utf8_lossy(&b).into_owned())
+    }
+
+    fn running_search(id: u64, owner: &str) -> SearchInfo {
+        SearchInfo {
+            id,
+            query: "q".into(),
+            state: SearchState::Running,
+            results: vec![],
+            errors: vec![],
+            owner: owner.into(),
+        }
+    }
+
+    async fn post_search(st: &AppState, client: &str, q: &str) -> (StatusCode, String) {
+        let r = router(st.clone())
+            .oneshot(
+                Request::post("/api/searches")
+                    .header("content-type", "application/json")
+                    .header("x-client-id", client)
+                    .body(Body::from(format!(r#"{{"q":"{q}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let s = r.status();
+        let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        (s, String::from_utf8_lossy(&b).into_owned())
+    }
+
+    /// With 10 searches running/waiting the 11th is refused immediately (429), nothing is queued.
+    #[tokio::test]
+    async fn eleventh_search_is_refused_immediately() {
+        let st = empty_state();
+        assert_eq!(st.cfg.search.max_queued, 10);
+        for i in 1..=10 {
+            st.searches
+                .lock()
+                .unwrap()
+                .insert(i, running_search(i, "windowAAAA"));
+        }
+        let t = std::time::Instant::now();
+        let (s, b) = post_search(&st, "windowBBBB", "foo").await;
+        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{b}");
+        assert!(b.contains("queue full") && b.contains("10"), "{b}");
+        assert!(t.elapsed() < std::time::Duration::from_millis(500));
+        assert_eq!(st.searches.lock().unwrap().len(), 10, "nothing was queued");
+        // one finishes -> the next one is accepted again
+        st.searches.lock().unwrap().get_mut(&3).unwrap().state = SearchState::Done;
+        let (s, _) = post_search(&st, "windowBBBB", "foo").await;
+        assert_eq!(s, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn search_job_runs_to_done_and_is_private_to_its_window() {
+        let st = empty_state(); // no servers: finishes right away with no results
+        let (s, b) = post_search(&st, "windowAAAA", "hello").await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+        let id: u64 = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let uri = |c: &str| format!("/api/searches/{id}?client={c}");
+        let mut done = false;
+        for _ in 0..50 {
+            let (s, b) = get_req_anon(router(st.clone()), &uri("windowAAAA")).await;
+            assert_eq!(s, StatusCode::OK);
+            if b.contains(r#""state":"done""#) {
+                done = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(done, "search never finished");
+        let (s, _) = get_req_anon(router(st.clone()), &uri("windowBBBB")).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        // invalid input
+        assert_eq!(
+            post_search(&st, "windowAAAA", "  ").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post_search(&st, "bad id", "x").await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn search_events_only_reach_their_window() {
+        let st = empty_state();
+        let open = |c: &str| {
+            let app = router(st.clone());
+            let uri = format!("/api/events?client={c}");
+            async move {
+                app.oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .into_body()
+                    .into_data_stream()
+            }
+        };
+        let mut a = open("windowAAAA").await;
+        let mut b = open("windowBBBB").await;
+        let (s, _) = post_search(&st, "windowAAAA", "hello").await;
+        assert_eq!(s, StatusCode::ACCEPTED);
+        let got_a = tokio::time::timeout(std::time::Duration::from_secs(2), a.next())
+            .await
+            .expect("A gets its own search event")
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&got_a).contains("event: search"));
+        let got_b = tokio::time::timeout(std::time::Duration::from_millis(300), b.next()).await;
+        assert!(got_b.is_err(), "window B received A's search event");
     }
 
     #[tokio::test]
