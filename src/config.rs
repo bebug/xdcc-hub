@@ -1,0 +1,191 @@
+//! Static JSON config: loading, validation, conversion to `ServerSpec`.
+
+use crate::supervisor::ServerSpec;
+use regex::Regex;
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    pub download_dir: String,
+    pub servers: Vec<Server>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Server {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub tls: bool,
+    pub nick: String,
+    #[serde(default)]
+    pub alt_nicks: Vec<String>,
+    #[serde(default)]
+    pub auth: Auth,
+    pub channels: Vec<Channel>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Auth {
+    #[serde(default = "default_method")]
+    pub method: String,
+    #[serde(default)]
+    pub auto_register: bool,
+    pub register_command: Option<String>,
+    pub email: Option<String>,
+    pub identify_command: Option<String>,
+    pub wait_for_identify_ms: Option<u64>,
+}
+
+fn default_method() -> String {
+    "none".into()
+}
+
+impl Default for Auth {
+    fn default() -> Self {
+        Auth {
+            method: default_method(),
+            auto_register: false,
+            register_command: None,
+            email: None,
+            identify_command: None,
+            wait_for_identify_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Channel {
+    pub name: String,
+    pub search: Search,
+    pub result_pattern: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Search {
+    pub command: String,
+    pub reply: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read config: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid config: {0}")]
+    Invalid(String),
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Config, ConfigError> {
+        Self::parse(&std::fs::read_to_string(path)?)
+    }
+
+    pub fn parse(s: &str) -> Result<Config, ConfigError> {
+        let c: Config = serde_json::from_str(s)?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |m: String| Err(ConfigError::Invalid(m));
+        if self.servers.is_empty() {
+            return bad("no servers configured".into());
+        }
+        let mut ids = HashSet::new();
+        for s in &self.servers {
+            if !ids.insert(&s.id) {
+                return bad(format!("duplicate server id '{}'", s.id));
+            }
+            if s.host.is_empty() || s.port == 0 || s.nick.is_empty() {
+                return bad(format!("server '{}': host/port/nick required", s.id));
+            }
+            if s.channels.is_empty() {
+                return bad(format!("server '{}': no channels", s.id));
+            }
+            if !["none", "nickserv"].contains(&s.auth.method.as_str()) {
+                return bad(format!(
+                    "server '{}': unknown auth method '{}'",
+                    s.id, s.auth.method
+                ));
+            }
+            for ch in &s.channels {
+                if !(ch.name.starts_with('#') || ch.name.starts_with('&')) {
+                    return bad(format!("server '{}': bad channel '{}'", s.id, ch.name));
+                }
+                if !ch.search.command.contains("{query}") {
+                    return bad(format!(
+                        "{}/{}: search.command needs {{query}}",
+                        s.id, ch.name
+                    ));
+                }
+                if !["channel", "dcc_list"].contains(&ch.search.reply.as_str()) {
+                    return bad(format!(
+                        "{}/{}: unknown reply '{}'",
+                        s.id, ch.name, ch.search.reply
+                    ));
+                }
+                let re = Regex::new(&ch.result_pattern).map_err(|e| {
+                    ConfigError::Invalid(format!("{}/{}: regex: {e}", s.id, ch.name))
+                })?;
+                for g in ["pack", "name"] {
+                    if !re.capture_names().flatten().any(|n| n == g) {
+                        return bad(format!("{}/{}: regex lacks group '{g}'", s.id, ch.name));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Server {
+    pub fn to_spec(&self) -> ServerSpec {
+        let mut nicks = vec![self.nick.clone()];
+        nicks.extend(self.alt_nicks.iter().cloned());
+        ServerSpec {
+            addr: format!("{}:{}", self.host, self.port),
+            nicks,
+            channels: self.channels.iter().map(|c| c.name.clone()).collect(),
+            backoff_base: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(60),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../config.example.json");
+
+    #[test]
+    fn example_config_is_valid() {
+        let c = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(c.servers.len(), 2);
+        let spec = c.servers[0].to_spec();
+        assert_eq!(spec.addr, "127.0.0.1:6667");
+        assert_eq!(spec.nicks.len(), 3);
+        assert_eq!(spec.channels, vec!["#movies", "#music"]);
+    }
+
+    #[test]
+    fn rejects_bad_regex_and_missing_groups() {
+        let bad = EXAMPLE.replacen("(?P<pack>", "(?P<pk>", 1);
+        assert!(Config::parse(&bad).is_err());
+        let bad = EXAMPLE.replacen("\"^#(?P<pack>", "\"^#(", 1);
+        assert!(Config::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn rejects_dup_ids_and_missing_query() {
+        let bad = EXAMPLE.replace("example-net", "local");
+        assert!(matches!(Config::parse(&bad), Err(ConfigError::Invalid(_))));
+        let bad = EXAMPLE.replacen("@find {query}", "@find", 1);
+        assert!(Config::parse(&bad).is_err());
+    }
+}

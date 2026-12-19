@@ -2,6 +2,7 @@
 
 mod backoff;
 mod client;
+mod config;
 mod irc;
 mod supervisor;
 
