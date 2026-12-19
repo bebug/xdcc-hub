@@ -37,7 +37,8 @@ Bot environment variables: `XDCC_RATE` (bytes/s throttle, e.g. for cancel tests)
 
 ## Use it with the app
 
-`web/e2e/testbed.config.json` is a ready-made app config for this test bed (the Playwright tests use it):
+`web/e2e/testbed.config.json` is a ready-made app config for this test bed (the Playwright tests use it). It sets
+`download.allow_private_dcc: true`, because the bots offer DCC on 127.0.0.1, which the app refuses by default:
 
 ```bash
 cargo run --release -- web/e2e/testbed.config.json 127.0.0.1:8080

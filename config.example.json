@@ -69,6 +69,11 @@
     "passive_ip": null,
     "passive_ports": "49152-49199",
     "passive_accept_secs": 120,
-    "retention_secs": 3600
+    "retention_secs": 3600,
+    "allow_private_dcc": false,
+    "max_file_size_mb": 20480,
+    "dcc_connect_timeout_secs": 20,
+    "dcc_idle_timeout_secs": 60,
+    "max_parallel_downloads": 8
   }
 }

@@ -32,9 +32,34 @@ pub struct DownloadSettings {
     /// Files in `download_dir` older than this many seconds are deleted (default 3600 = 1 hour,
     /// 0 = keep forever). The directory is treated as a cache owned by the app.
     pub retention_secs: u64,
+    /// Accept DCC offers that point to loopback/private/link-local addresses. Default false: a
+    /// malicious bot could otherwise make this host connect to your LAN or localhost services.
+    /// Only for the local test bed.
+    pub allow_private_dcc: bool,
+    /// Largest file in MiB (also enforced while receiving when the bot announces no size).
+    pub max_file_size_mb: u64,
+    /// TCP connect timeout for active DCC.
+    pub dcc_connect_timeout_secs: u64,
+    /// A transfer is aborted after this many seconds without data.
+    pub dcc_idle_timeout_secs: u64,
+    /// Downloads running or waiting in a bot queue at the same time; the next request gets HTTP 429.
+    pub max_parallel_downloads: usize,
 }
 
 impl DownloadSettings {
+    /// Passive settings plus the safety limits, as used by `transfer::fetch_pack`.
+    pub fn dcc_opts(&self) -> Result<crate::dcc::DccOpts, String> {
+        Ok(crate::dcc::DccOpts {
+            passive: self.passive()?,
+            limits: crate::dcc::DccLimits {
+                allow_private: self.allow_private_dcc,
+                max_file_size: self.max_file_size_mb.saturating_mul(1024 * 1024),
+                connect_timeout: Duration::from_secs(self.dcc_connect_timeout_secs),
+                idle_timeout: Duration::from_secs(self.dcc_idle_timeout_secs),
+            },
+        })
+    }
+
     /// Parsed passive-DCC settings (validated in `Config::validate`).
     pub fn passive(&self) -> Result<crate::dcc::PassiveCfg, String> {
         let ip = match self.passive_ip.as_deref() {
@@ -80,6 +105,11 @@ impl Default for DownloadSettings {
             passive_ports: "49152-49199".into(),
             passive_accept_secs: 120,
             retention_secs: 3600,
+            allow_private_dcc: false,
+            max_file_size_mb: 20 * 1024,
+            dcc_connect_timeout_secs: 20,
+            dcc_idle_timeout_secs: 60,
+            max_parallel_downloads: 8,
         }
     }
 }
@@ -273,6 +303,14 @@ impl Config {
         }
         if let Err(e) = self.download.passive() {
             return bad(format!("download: {e}"));
+        }
+        let d = &self.download;
+        if d.max_file_size_mb == 0
+            || d.dcc_connect_timeout_secs == 0
+            || d.dcc_idle_timeout_secs == 0
+            || d.max_parallel_downloads == 0
+        {
+            return bad("download: max_file_size_mb, dcc_connect_timeout_secs, dcc_idle_timeout_secs and max_parallel_downloads must be > 0".into());
         }
         if self.download.offer_wait_ms == 0 {
             return bad("download.offer_wait_ms must be > 0".into());
@@ -512,5 +550,41 @@ mod tests {
             "\"x\":1",
         );
         assert!(Config::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn dcc_safety_settings_have_strict_defaults_and_are_validated() {
+        let mk = |extra: &str| {
+            format!(
+                r##"{{"download_dir":"d","download":{{{extra}}},"servers":[{{"id":"a","host":"h","port":1,"nick":"n",
+                "channels":[{{"name":"#a","search":{{"reply":"channel"}},
+                "result_pattern":"(?P<pack>\\d+) (?P<size>\\S+) (?P<name>.+)"}}]}}]}}"##
+            )
+        };
+        let c = Config::parse(&mk("")).unwrap();
+        let o = c.download.dcc_opts().unwrap();
+        assert!(
+            !o.limits.allow_private,
+            "private DCC targets are refused by default"
+        );
+        assert_eq!(o.limits.max_file_size, 20 * 1024 * 1024 * 1024);
+        assert_eq!(o.limits.connect_timeout.as_secs(), 20);
+        assert_eq!(o.limits.idle_timeout.as_secs(), 60);
+        assert_eq!(c.download.max_parallel_downloads, 8);
+        let c = Config::parse(&mk(r#""allow_private_dcc":true,"max_file_size_mb":5"#)).unwrap();
+        let o = c.download.dcc_opts().unwrap();
+        assert!(o.limits.allow_private);
+        assert_eq!(o.limits.max_file_size, 5 * 1024 * 1024);
+        for zero in [
+            "max_file_size_mb",
+            "dcc_connect_timeout_secs",
+            "dcc_idle_timeout_secs",
+            "max_parallel_downloads",
+        ] {
+            assert!(
+                Config::parse(&mk(&format!(r#""{zero}":0"#))).is_err(),
+                "{zero}=0 must be rejected"
+            );
+        }
     }
 }

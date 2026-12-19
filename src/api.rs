@@ -97,7 +97,8 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     pub search_window: Duration,
     pub offer_wait: Duration,
-    passive: crate::dcc::PassiveCfg,
+    dcc: crate::dcc::DccOpts,
+    max_parallel: usize,
     downloads: Arc<Mutex<BTreeMap<u64, DownloadInfo>>>,
     next_id: Arc<AtomicU64>,
     aborts: Arc<Mutex<BTreeMap<u64, tokio::task::AbortHandle>>>,
@@ -159,10 +160,11 @@ impl AppState {
         let hub = Hub::start(&cfg.servers, &accounts);
         let status_events = broadcast::channel(256).0;
         let offer_wait = Duration::from_millis(cfg.download.offer_wait_ms);
-        let passive = cfg
+        let dcc = cfg
             .download
-            .passive()
+            .dcc_opts()
             .expect("validated by Config::validate");
+        let max_parallel = cfg.download.max_parallel_downloads;
         for h in hub.handles() {
             // forward every status change of this server to the SSE stream
             let mut rx = h.watch_status();
@@ -178,7 +180,8 @@ impl AppState {
             cfg: Arc::new(cfg),
             search_window: Duration::from_secs(4),
             offer_wait,
-            passive,
+            dcc,
+            max_parallel,
             downloads: Arc::default(),
             next_id: Arc::new(AtomicU64::new(1)),
             aborts: Arc::default(),
@@ -310,6 +313,16 @@ impl AppState {
         Ok(info)
     }
 
+    /// Downloads that are running or waiting in a bot queue.
+    fn active_downloads(&self) -> usize {
+        self.downloads
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|d| matches!(d.status, Status::Running | Status::Queued))
+            .count()
+    }
+
     /// Start the background job that deletes old files (see `download.retention_secs`).
     /// Must be called inside a tokio runtime.
     pub fn spawn_cleanup(&self) {
@@ -402,10 +415,10 @@ impl AppState {
             let (tx, mut rx) = watch::channel(Progress::default());
             let dir = std::path::PathBuf::from(&st.cfg.download_dir);
             let offer_wait = st.offer_wait;
-            let passive = st.passive.clone();
+            let dcc = st.dcc.clone();
             let (ntx, mut nrx) = tokio::sync::mpsc::unbounded_channel::<String>();
             let fetch = tokio::spawn(async move {
-                fetch_pack(&handle, &bot, pack, &dir, offer_wait, &tx, &ntx, &passive).await
+                fetch_pack(&handle, &bot, pack, &dir, offer_wait, &tx, &ntx, &dcc).await
             });
             // queue messages of the bot ("position 3 of 7") -> status "queued" + note
             let st_notes = st.clone();
@@ -701,6 +714,9 @@ async fn create_download(
     if req.bot.trim().is_empty() || req.bot.contains(char::is_whitespace) {
         return Err((StatusCode::BAD_REQUEST, "invalid bot nick"));
     }
+    if st.active_downloads() >= st.max_parallel {
+        return Err((StatusCode::TOO_MANY_REQUESTS, "too many downloads running"));
+    }
     st.start_download(&req.server, req.bot, req.pack, owner)
         .map(|d| (StatusCode::ACCEPTED, Json(d)))
         .ok_or((StatusCode::NOT_FOUND, "unknown server"))
@@ -949,6 +965,58 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!f.exists(), "background job removed the old file");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn too_many_active_downloads_are_refused_with_429() {
+        let st = AppState::new(Config {
+            download_dir: "d".into(),
+            servers: vec![],
+            search: Default::default(),
+            download: crate::config::DownloadSettings {
+                max_parallel_downloads: 2,
+                ..Default::default()
+            },
+        });
+        let mk = |id, status| DownloadInfo {
+            id,
+            server: "s".into(),
+            bot: "b".into(),
+            pack: 1,
+            status,
+            received: 0,
+            total: 0,
+            file: None,
+            error: None,
+            note: None,
+            expired: false,
+            owner: "testclient1".into(),
+        };
+        let body = r#"{"server":"nope","bot":"Bot","pack":1}"#;
+        {
+            let mut m = st.downloads.lock().unwrap();
+            m.insert(1, mk(1, Status::Running));
+            m.insert(2, mk(2, Status::Done)); // finished ones do not count
+        }
+        // one slot free: passes the limit (and fails later on the unknown server)
+        assert_eq!(
+            post_json(router(st.clone()), "/api/downloads", body).await,
+            StatusCode::NOT_FOUND
+        );
+        st.downloads
+            .lock()
+            .unwrap()
+            .insert(3, mk(3, Status::Queued)); // queued counts
+        assert_eq!(
+            post_json(router(st.clone()), "/api/downloads", body).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // cancelling one frees a slot again
+        st.downloads.lock().unwrap().get_mut(&3).unwrap().status = Status::Cancelled;
+        assert_eq!(
+            post_json(router(st), "/api/downloads", body).await,
+            StatusCode::NOT_FOUND
+        );
     }
 
     pub fn empty_state() -> AppState {
@@ -1315,7 +1383,10 @@ mod tests {
             download_dir: dir.display().to_string(),
             servers: vec![crate::supervisor::tests::server_json(port, "me", &["#a"])],
             search: Default::default(),
-            download: Default::default(),
+            download: crate::config::DownloadSettings {
+                allow_private_dcc: true,
+                ..Default::default()
+            },
         });
         let (s, b) = {
             let r = router(st.clone())
@@ -1370,7 +1441,10 @@ mod tests {
             download_dir: "d".into(),
             servers: vec![],
             search: Default::default(),
-            download: Default::default(),
+            download: crate::config::DownloadSettings {
+                allow_private_dcc: true,
+                ..Default::default()
+            },
         };
         cfg.search.max_results = 3;
         let st = AppState::new(cfg);

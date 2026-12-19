@@ -44,6 +44,13 @@ authentication: do not expose it to the network unprotected.
 - `search`: `first_wait_ms`, `idle_ms`, `max_ms`, `max_queued` (live search timing and queue limit;
   the search after the `max_queued`-th is refused immediately with HTTP 429) and `max_results`
   (results kept per search, default 500; the UI shows a notice when the cap is hit).
+- `download` safety limits: `allow_private_dcc` (default false: DCC offers pointing to loopback, private,
+  link-local or other non-public addresses are refused, so a malicious bot cannot make this host connect
+  to your LAN; set true only for the local test bed), `max_file_size_mb` (default 20480; enforced against
+  the announced size and while receiving), `dcc_connect_timeout_secs` (20), `dcc_idle_timeout_secs` (60,
+  a stalled transfer is aborted), `max_parallel_downloads` (8, further requests get HTTP 429). A download
+  never overwrites an existing file: a name clash becomes `name (1).ext`; files that cannot fit on the
+  disk (keeping a reserve) are refused.
 - `download`: `retention_secs` (default 3600: a background job deletes files in `download_dir` that are
   older than this; 0 = keep forever. Treat `download_dir` as an app-owned cache: it only removes regular,
   non-hidden files directly in it, never sub-directories or symlinks; the UI shows "File removed (expired)"),

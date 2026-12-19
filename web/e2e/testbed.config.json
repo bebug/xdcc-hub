@@ -84,6 +84,7 @@
   "download": {
     "passive_ip": "127.0.0.1",
     "passive_ports": "47300-47310",
-    "passive_accept_secs": 10
+    "passive_accept_secs": 10,
+    "allow_private_dcc": true
   }
 }

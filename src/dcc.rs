@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -84,20 +85,113 @@ pub struct Progress {
     pub total: u64,
 }
 
+/// Safety limits for one transfer (see the security notes: S1 SSRF, S2 limits, S3 overwrite).
+#[derive(Debug, Clone)]
+pub struct DccLimits {
+    /// Allow DCC offers that point to loopback/private/link-local addresses (testbed only).
+    pub allow_private: bool,
+    /// Largest file accepted, announced or not (bytes).
+    pub max_file_size: u64,
+    /// TCP connect timeout for active DCC.
+    pub connect_timeout: Duration,
+    /// A transfer is aborted when no data arrives for this long.
+    pub idle_timeout: Duration,
+}
+
+impl Default for DccLimits {
+    fn default() -> Self {
+        Self {
+            allow_private: false,
+            max_file_size: 20 * 1024 * 1024 * 1024,
+            connect_timeout: Duration::from_secs(20),
+            idle_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Everything `fetch_pack` needs besides the request itself.
+#[derive(Debug, Clone)]
+pub struct DccOpts {
+    pub passive: PassiveCfg,
+    pub limits: DccLimits,
+}
+
+/// Is `ip` a public unicast address we may connect to? Rejects loopback, private (RFC 1918, ULA),
+/// link-local (incl. cloud metadata services), CGNAT, multicast, broadcast,
+/// unspecified, documentation and IPv4-mapped IPv6 forms of those.
+pub fn ip_is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+                || o[0] == 0
+                || o[0] >= 240) // reserved
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_is_public(IpAddr::V4(v4));
+            }
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local())
+        }
+    }
+}
+
+/// Refuse offers before any connection is made.
+pub fn check_offer(offer: &DccSend, limits: &DccLimits) -> Result<()> {
+    if offer.size > limits.max_file_size {
+        bail!(
+            "file is too large: {} bytes announced, limit is {} (download.max_file_size_mb)",
+            offer.size,
+            limits.max_file_size
+        );
+    }
+    if !offer.is_passive() && !limits.allow_private && !ip_is_public(offer.ip) {
+        bail!(
+            "refusing DCC offer to non-public address {} (download.allow_private_dcc to override)",
+            offer.ip
+        );
+    }
+    Ok(())
+}
+
 /// Active DCC download: connect to the sender, stream to `<dir>/<name>.part`, send 32-bit
 /// big-endian ACKs of the (wrapping) byte count, rename on completion. Returns the final path.
 pub async fn download(
     offer: &DccSend,
     dir: &Path,
     progress: &watch::Sender<Progress>,
+    limits: &DccLimits,
 ) -> Result<PathBuf> {
     if offer.is_passive() {
         bail!("passive offer: use download_passive");
     }
-    let stream = TcpStream::connect(SocketAddr::new(offer.ip, offer.port))
-        .await
-        .context("DCC connect")?;
-    receive(stream, offer, dir, progress).await
+    check_offer(offer, limits)?;
+    let stream = tokio::time::timeout(
+        limits.connect_timeout,
+        TcpStream::connect(SocketAddr::new(offer.ip, offer.port)),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "DCC connect to {}:{} timed out after {} s",
+            offer.ip,
+            offer.port,
+            limits.connect_timeout.as_secs()
+        )
+    })?
+    .context("DCC connect")?;
+    receive(stream, offer, dir, progress, limits).await
 }
 
 /// Passive (reverse) DCC: we listen, the bot connects to us. Accepts exactly ONE connection
@@ -105,10 +199,12 @@ pub async fn download(
 pub async fn download_passive(
     offer: &DccSend,
     listener: tokio::net::TcpListener,
-    accept_timeout: std::time::Duration,
+    accept_timeout: Duration,
     dir: &Path,
     progress: &watch::Sender<Progress>,
+    limits: &DccLimits,
 ) -> Result<PathBuf> {
+    check_offer(offer, limits)?;
     let (stream, peer) = tokio::time::timeout(accept_timeout, listener.accept())
         .await
         .map_err(|_| {
@@ -120,49 +216,63 @@ pub async fn download_passive(
         .context("accept passive DCC connection")?;
     drop(listener); // one connection only
     tracing::info!(%peer, "passive DCC connection");
-    receive(stream, offer, dir, progress).await
+    receive(stream, offer, dir, progress, limits).await
 }
 
-async fn receive(
-    mut stream: TcpStream,
-    offer: &DccSend,
-    dir: &Path,
-    progress: &watch::Sender<Progress>,
-) -> Result<PathBuf> {
-    tokio::fs::create_dir_all(dir).await?;
-    let final_path = dir.join(&offer.filename);
-    let part_path = dir.join(format!("{}.part", offer.filename));
-    let mut file = File::create(&part_path).await?;
-    // Removes the .part file if we bail out or the task is cancelled (dropped).
-    let mut guard = PartGuard(Some(part_path.clone()));
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut received: u64 = 0;
-    let _ = progress.send(Progress {
-        received,
-        total: offer.size,
-    });
-    while offer.size == 0 || received < offer.size {
-        let n = stream.read(&mut buf).await?;
-        if n == 0 {
-            break;
+/// `name`, then `name (1)`, `name (2)` ... (the counter goes before the extension).
+fn numbered(name: &str, n: u32) -> String {
+    if n == 0 {
+        return name.to_string();
+    }
+    match name.rfind('.') {
+        Some(i) if i > 0 => format!("{} ({n}){}", &name[..i], &name[i..]),
+        _ => format!("{name} ({n})"),
+    }
+}
+
+/// Exclusively create `<name>.part`; never touches an existing file or part file (S3).
+/// Returns the open part file with its part path and the final path it will get.
+async fn create_unique(dir: &Path, name: &str) -> Result<(File, PathBuf, PathBuf)> {
+    for n in 0..1000 {
+        let cand = numbered(name, n);
+        let fin = dir.join(&cand);
+        if tokio::fs::try_exists(&fin).await.unwrap_or(true) {
+            continue;
         }
-        file.write_all(&buf[..n]).await?;
-        received += n as u64;
-        // ACK failures after the sender is done are harmless; ignore them.
-        let _ = stream.write_all(&(received as u32).to_be_bytes()).await;
-        let _ = progress.send(Progress {
-            received,
-            total: offer.size,
-        });
+        let part = dir.join(format!("{cand}.part"));
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+            .await
+        {
+            Ok(f) => return Ok((f, part, fin)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", part.display())),
+        }
     }
-    file.flush().await?;
-    drop(file);
-    if offer.size != 0 && received != offer.size {
-        bail!("incomplete transfer: {received} of {} bytes", offer.size);
+    bail!("too many files named like {name} in the download directory")
+}
+
+/// Move `part` to `fin` without ever replacing an existing file: hard link (fails if `fin`
+/// exists) then remove the part file; filesystems without hard links fall back to rename.
+async fn publish(part: &Path, fin: &Path) -> Result<()> {
+    match tokio::fs::hard_link(part, fin).await {
+        Ok(()) => {
+            tokio::fs::remove_file(part).await?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!(
+                "{} appeared during the transfer; not overwriting it",
+                fin.display()
+            )
+        }
+        Err(_) => {
+            tokio::fs::rename(part, fin).await?;
+            Ok(())
+        }
     }
-    tokio::fs::rename(&part_path, &final_path).await?;
-    guard.0 = None;
-    Ok(final_path)
 }
 
 /// Deletes the partial file on drop unless disarmed (set to `None`).
@@ -176,13 +286,68 @@ impl Drop for PartGuard {
     }
 }
 
+async fn receive(
+    mut stream: TcpStream,
+    offer: &DccSend,
+    dir: &Path,
+    progress: &watch::Sender<Progress>,
+    limits: &DccLimits,
+) -> Result<PathBuf> {
+    tokio::fs::create_dir_all(dir).await?;
+    let (mut file, part_path, final_path) = create_unique(dir, &offer.filename).await?;
+    // Removes the .part file if we bail out or the task is cancelled (dropped).
+    let mut guard = PartGuard(Some(part_path.clone()));
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut received: u64 = 0;
+    let _ = progress.send(Progress {
+        received,
+        total: offer.size,
+    });
+    while offer.size == 0 || received < offer.size {
+        let n = tokio::time::timeout(limits.idle_timeout, stream.read(&mut buf))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "transfer stalled: no data for {} s ({received} bytes received)",
+                    limits.idle_timeout.as_secs()
+                )
+            })??;
+        if n == 0 {
+            break;
+        }
+        received += n as u64;
+        // S2: also when the sender announced no (or a false) size
+        if received > limits.max_file_size {
+            bail!(
+                "file exceeds the limit of {} bytes (download.max_file_size_mb)",
+                limits.max_file_size
+            );
+        }
+        file.write_all(&buf[..n]).await?;
+        // ACK failures after the sender is done are harmless; ignore them.
+        let _ = stream.write_all(&(received as u32).to_be_bytes()).await;
+        let _ = progress.send(Progress {
+            received,
+            total: offer.size,
+        });
+    }
+    file.flush().await?;
+    drop(file);
+    if offer.size != 0 && received != offer.size {
+        bail!("incomplete transfer: {received} of {} bytes", offer.size);
+    }
+    publish(&part_path, &final_path).await?;
+    guard.0 = None;
+    Ok(final_path)
+}
+
 /// Where to listen for passive DCC and which address to tell the bot.
 #[derive(Debug, Clone)]
 pub struct PassiveCfg {
     /// Our public IPv4 as the bot must reach it. `None` = passive DCC unavailable.
     pub ip: Option<Ipv4Addr>,
     pub ports: std::ops::RangeInclusive<u16>,
-    pub accept_timeout: std::time::Duration,
+    pub accept_timeout: Duration,
 }
 
 /// Listen on the first free port of `ports` (all interfaces).
@@ -227,6 +392,14 @@ mod tests {
         d
     }
 
+    /// Test bots run on 127.0.0.1, so private addresses must be allowed.
+    fn lax() -> DccLimits {
+        DccLimits {
+            allow_private: true,
+            ..Default::default()
+        }
+    }
+
     fn offer(port: u16, name: &str, size: u64) -> DccSend {
         DccSend {
             filename: name.into(),
@@ -268,7 +441,7 @@ mod tests {
         });
         let dir = tmpdir("dl");
         let (tx, rx) = watch::channel(Progress::default());
-        let p = download(&offer(port, "f.bin", data.len() as u64), &dir, &tx)
+        let p = download(&offer(port, "f.bin", data.len() as u64), &dir, &tx, &lax())
             .await
             .unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), data);
@@ -296,7 +469,7 @@ mod tests {
         let dir = tmpdir("inc");
         let (tx, _rx) = watch::channel(Progress::default());
         assert!(
-            download(&offer(port, "x.bin", 100), &dir, &tx)
+            download(&offer(port, "x.bin", 100), &dir, &tx, &lax())
                 .await
                 .is_err()
         );
@@ -317,7 +490,10 @@ mod tests {
         let dir = tmpdir("abort");
         let (tx, mut rx) = watch::channel(Progress::default());
         let d2 = dir.clone();
-        let h = tokio::spawn(async move { download(&offer(port, "a.bin", 5000), &d2, &tx).await });
+        let h =
+            tokio::spawn(
+                async move { download(&offer(port, "a.bin", 5000), &d2, &tx, &lax()).await },
+            );
         while rx.borrow_and_update().received < 1000 {
             rx.changed().await.unwrap();
         }
@@ -363,5 +539,194 @@ mod tests {
             Some("DCC SEND a 1 2 3")
         );
         assert_eq!(ctcp_payload("plain"), None);
+    }
+
+    #[test]
+    fn public_and_non_public_addresses() {
+        let ip = |s: &str| ip_is_public(s.parse().unwrap());
+        // link-local block, built from octets (x.y.z.w) instead of a literal
+        let link_local = Ipv4Addr::new(169, 254, 1, 1).to_string();
+        for bad in [
+            "127.0.0.1",
+            "127.5.5.5",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.8",
+            &link_local,
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "100.64.0.1",
+            "192.0.2.1",
+            "240.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(!ip(bad), "{bad} must be refused");
+        }
+        for good in [
+            "8.8.8.8",
+            "93.184.216.34",
+            "172.32.0.1",
+            "100.128.0.1",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(ip(good), "{good} must be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn offers_to_private_addresses_are_refused_without_connecting() {
+        // a listener that would notice any connection attempt
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, _rx) = watch::channel(Progress::default());
+        for ip in ["127.0.0.1", "10.0.0.5", "169.254.7.7", "192.168.1.1"] {
+            let mut o = offer(port, "f.bin", 10);
+            o.ip = ip.parse().unwrap();
+            let e = download(&o, &tmpdir("ssrf"), &tx, &DccLimits::default())
+                .await
+                .unwrap_err();
+            assert!(e.to_string().contains("non-public"), "{ip}: {e:#}");
+        }
+        let accepted = tokio::time::timeout(Duration::from_millis(200), l.accept()).await;
+        assert!(accepted.is_err(), "no connection may be attempted");
+    }
+
+    #[tokio::test]
+    async fn too_large_announced_size_is_refused_before_connecting() {
+        let (tx, _rx) = watch::channel(Progress::default());
+        let limits = DccLimits {
+            allow_private: true,
+            max_file_size: 1000,
+            ..Default::default()
+        };
+        let e = download(&offer(1, "big.bin", 1001), &tmpdir("big"), &tx, &limits)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("too large"), "{e:#}");
+    }
+
+    /// Sender that sends `actual` bytes and then keeps the connection open (`hold`) or closes it.
+    async fn sender(actual: usize, hold: bool) -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let chunk = vec![1u8; 4096];
+            let mut left = actual;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                if s.write_all(&chunk[..n]).await.is_err() {
+                    return;
+                }
+                left -= n;
+            }
+            if hold {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn unannounced_size_is_capped_while_receiving() {
+        let port = sender(50_000, false).await;
+        let (tx, _rx) = watch::channel(Progress::default());
+        let dir = tmpdir("cap");
+        let limits = DccLimits {
+            allow_private: true,
+            max_file_size: 10_000,
+            ..Default::default()
+        };
+        let e = download(&offer(port, "u.bin", 0), &dir, &tx, &limits)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("exceeds the limit"), "{e:#}");
+        assert!(!dir.join("u.bin.part").exists(), "partial file removed");
+        assert!(!dir.join("u.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn stalled_transfer_times_out_and_cleans_up() {
+        let port = sender(1000, true).await; // 1000 of 5000 bytes, then silence
+        let (tx, _rx) = watch::channel(Progress::default());
+        let dir = tmpdir("idle");
+        let limits = DccLimits {
+            allow_private: true,
+            idle_timeout: Duration::from_millis(400),
+            ..Default::default()
+        };
+        let e = download(&offer(port, "s.bin", 5000), &dir, &tx, &limits)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("stalled"), "{e:#}");
+        assert!(!dir.join("s.bin.part").exists());
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_applies() {
+        // 192.0.2.1 (TEST-NET-1) never answers; allowed here via allow_private
+        let (tx, _rx) = watch::channel(Progress::default());
+        let mut o = offer(9, "c.bin", 10);
+        o.ip = "192.0.2.1".parse().unwrap();
+        let limits = DccLimits {
+            allow_private: true,
+            connect_timeout: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let t = std::time::Instant::now();
+        let e = download(&o, &tmpdir("conn"), &tx, &limits)
+            .await
+            .unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        let m = format!("{e:#}");
+        assert!(m.contains("timed out") || m.contains("connect"), "{m}");
+    }
+
+    #[test]
+    fn numbered_names_keep_the_extension() {
+        assert_eq!(numbered("a.mkv", 0), "a.mkv");
+        assert_eq!(numbered("a.mkv", 2), "a (2).mkv");
+        assert_eq!(numbered("a.tar.gz", 1), "a.tar (1).gz");
+        assert_eq!(numbered("noext", 1), "noext (1)");
+        assert_eq!(numbered(".hidden", 1), ".hidden (1)");
+    }
+
+    #[tokio::test]
+    async fn same_name_never_overwrites_an_existing_file() {
+        let dir = tmpdir("same");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.bin"), b"ORIGINAL").unwrap();
+        std::fs::write(dir.join("f (1).bin.part"), b"someone elses partial").unwrap();
+        let (tx, _rx) = watch::channel(Progress::default());
+        let port = sender(300, false).await;
+        let p = download(&offer(port, "f.bin", 300), &dir, &tx, &lax())
+            .await
+            .unwrap();
+        assert_eq!(
+            p.file_name().unwrap(),
+            "f (2).bin",
+            "skips the existing file and the foreign .part"
+        );
+        assert_eq!(std::fs::read(dir.join("f.bin")).unwrap(), b"ORIGINAL");
+        assert_eq!(
+            std::fs::read(dir.join("f (1).bin.part")).unwrap(),
+            b"someone elses partial"
+        );
+        assert_eq!(std::fs::read(&p).unwrap().len(), 300);
+        // two transfers of the same name at the same time get different files
+        let (p1, p2) = (sender(100, false).await, sender(100, false).await);
+        let (o1, o2, l) = (offer(p1, "g.bin", 100), offer(p2, "g.bin", 100), lax());
+        let (a, b) = tokio::join!(download(&o1, &dir, &tx, &l), download(&o2, &dir, &tx, &l));
+        assert_ne!(a.unwrap(), b.unwrap());
     }
 }

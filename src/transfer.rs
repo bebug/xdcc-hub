@@ -1,7 +1,7 @@
 //! Request a pack from a bot over the persistent IRC connection and download it via DCC.
 
 use crate::dcc::{
-    DccSend, PassiveCfg, Progress, bind_in_range, ctcp_payload, download, download_passive,
+    DccOpts, DccSend, Progress, bind_in_range, ctcp_payload, download, download_passive,
     parse_dcc_send, passive_reply,
 };
 use crate::irc::Message;
@@ -54,6 +54,35 @@ pub fn classify_note(text: &str) -> Option<BotNote> {
 ///
 /// While waiting, queue messages of the bot are forwarded to `notes` (for the UI). A clear
 /// refusal by the bot ends the wait with an error.
+/// Refuse a download that cannot fit on the disk (keeps 5 % or 256 MiB, whichever is larger, free).
+fn ensure_free_space(dir: &Path, need: u64) -> Result<()> {
+    if need == 0 {
+        return Ok(());
+    }
+    // the directory may not exist yet: ask the nearest existing parent
+    let mut probe = dir;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) => probe = p,
+            None => return Ok(()),
+        }
+    }
+    let Ok(free) = fs4::available_space(probe) else {
+        return Ok(()); // cannot tell: do not block the download
+    };
+    let total = fs4::total_space(probe).unwrap_or(0);
+    let reserve = (total / 20).max(256 * 1024 * 1024);
+    if free < need.saturating_add(reserve) {
+        bail!(
+            "not enough free disk space: file needs {} MiB, only {} MiB free (reserve {} MiB)",
+            need / (1024 * 1024),
+            free / (1024 * 1024),
+            reserve / (1024 * 1024)
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)] // one call site in the app; a struct would only add noise
 pub async fn fetch_pack(
     h: &ServerHandle,
@@ -63,8 +92,10 @@ pub async fn fetch_pack(
     offer_wait: Duration,
     progress: &watch::Sender<Progress>,
     notes: &mpsc::UnboundedSender<String>,
-    passive: &PassiveCfg,
+    opts: &DccOpts,
 ) -> Result<PathBuf> {
+    let passive = &opts.passive;
+    let limits = &opts.limits;
     // One transfer per bot at a time; released when this function returns (done, failed, cancelled).
     let lock = h.bot_lock(bot);
     let _bot_guard = match Arc::clone(&lock).try_lock_owned() {
@@ -90,6 +121,8 @@ pub async fn fetch_pack(
     h.send(Message::new("PRIVMSG", &[bot, &cmd])).await?;
     let offer = wait_for_offer(&mut rx, bot, &me, offer_wait, notes).await?;
     tracing::info!(file = %offer.filename, size = offer.size, passive = offer.is_passive(), "DCC offer");
+    crate::dcc::check_offer(&offer, limits)?;
+    ensure_free_space(dir, offer.size)?;
     if offer.is_passive() {
         // The bot cannot connect out (NAT/firewall): we listen and tell it where.
         let ip = passive.ip.context(
@@ -98,9 +131,17 @@ pub async fn fetch_pack(
         let listener = bind_in_range(&passive.ports).await?;
         let port = listener.local_addr()?.port();
         h.send(passive_reply(bot, &offer, ip, port)).await?;
-        return download_passive(&offer, listener, passive.accept_timeout, dir, progress).await;
+        return download_passive(
+            &offer,
+            listener,
+            passive.accept_timeout,
+            dir,
+            progress,
+            limits,
+        )
+        .await;
     }
-    download(&offer, dir, progress).await
+    download(&offer, dir, progress, limits).await
 }
 
 async fn wait_for_offer(
@@ -153,15 +194,27 @@ async fn wait_for_offer(
 pub(crate) mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::dcc::PassiveCfg;
     use crate::supervisor::{Hub, tests::no_accounts, tests::server_json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
-    fn no_passive() -> PassiveCfg {
-        PassiveCfg {
+    /// No passive DCC; the testbed bots live on 127.0.0.1, so private addresses are allowed.
+    fn no_passive() -> DccOpts {
+        opts_with(PassiveCfg {
             ip: None,
             ports: 47200..=47210,
             accept_timeout: Duration::from_secs(5),
+        })
+    }
+
+    fn opts_with(passive: PassiveCfg) -> DccOpts {
+        DccOpts {
+            passive,
+            limits: crate::dcc::DccLimits {
+                allow_private: true,
+                ..Default::default()
+            },
         }
     }
 
@@ -386,11 +439,11 @@ pub(crate) mod tests {
         let hub = Hub::start(&[server_json(port, "me", &["#a"])], &no_accounts());
         let dir = std::env::temp_dir().join(format!("xh-pass-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let cfg = PassiveCfg {
+        let cfg = opts_with(PassiveCfg {
             ip: Some(std::net::Ipv4Addr::LOCALHOST),
             ports: 47220..=47230,
             accept_timeout: Duration::from_secs(5),
-        };
+        });
         let (tx, rx) = watch::channel(Progress::default());
         let (ntx, _nrx) = mpsc::unbounded_channel();
         let p = fetch_pack(
@@ -460,6 +513,7 @@ pub(crate) mod tests {
             Duration::from_millis(300),
             &std::env::temp_dir().join("xh-pass-to"),
             &tx,
+            &crate::dcc::DccLimits::default(),
         )
         .await
         .unwrap_err();
@@ -605,6 +659,17 @@ pub(crate) mod tests {
         assert!(h.bot_lock("Bot").try_lock_owned().is_ok());
     }
 
+    #[test]
+    fn free_space_check_refuses_files_that_cannot_fit() {
+        let dir = std::env::temp_dir();
+        assert!(ensure_free_space(&dir, 0).is_ok());
+        assert!(ensure_free_space(&dir, 1024).is_ok());
+        // a not-yet-existing directory is judged by its nearest existing parent
+        assert!(ensure_free_space(&dir.join("nope/deeper"), 1024).is_ok());
+        let e = ensure_free_space(&dir, u64::MAX / 2).unwrap_err();
+        assert!(e.to_string().contains("not enough free disk space"), "{e}");
+    }
+
     /// Needs the local testbed on :6667 (`cargo test -- --ignored --test-threads=1`):
     /// downloads MusicBot pack 2 (4 MB) twice over the SAME connection.
     #[tokio::test]
@@ -612,7 +677,7 @@ pub(crate) mod tests {
     async fn live_download_from_testbed() {
         let json = r##"{"download_dir":"d","servers":[{"id":"local","host":"127.0.0.1","port":6667,"nick":"hubdl",
             "channels":[{"name":"#music","search":{"command":"!s {query}","reply":"channel"},
-            "result_pattern":"(?P<pack>\\d+) (?P<name>.+)"}]}]}"##;
+            "result_pattern":"#(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)"}]}]}"##;
         let c = Config::parse(json).unwrap();
         let hub = Hub::start(&c.servers, &no_accounts());
         let h = hub.get("local").unwrap();
