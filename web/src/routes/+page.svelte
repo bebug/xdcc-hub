@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte';
+  import { pct, parseDownloadEvent, applyEvent, newestFirst } from '$lib/format.js';
 
   let q = $state('');
   let results = $state([]);
@@ -32,13 +33,11 @@
     if (!r.ok) error = await r.text();
   }
 
-  const pct = (d) => (d.total > 0 ? Math.round((d.received / d.total) * 100) : 0);
-
   onMount(() => {
     const es = new EventSource('/api/events');
     es.addEventListener('download', (ev) => {
-      const d = JSON.parse(ev.data);
-      downloads[d.id] = d;
+      const d = parseDownloadEvent(ev.data);
+      if (d) downloads = applyEvent(downloads, d);
     });
     return () => es.close();
   });
@@ -78,7 +77,7 @@
 
   {#if Object.keys(downloads).length}
     <h2>Downloads</h2>
-    {#each Object.values(downloads).reverse() as d (d.id)}
+    {#each newestFirst(downloads) as d (d.id)}
       <div class="dl" role="group" aria-label={`Download ${d.id}`}>
         <span>#{d.id} {d.bot} pack {d.pack} — {d.status}</span>
         <progress max="100" value={pct(d)} aria-label={`Fortschritt Download ${d.id}`}></progress> {pct(d)}%
