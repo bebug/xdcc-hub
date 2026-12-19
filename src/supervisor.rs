@@ -37,12 +37,19 @@ pub struct ServerHandle {
     cmd_tx: mpsc::Sender<Message>,
     events: broadcast::Sender<Message>,
     status: watch::Receiver<ServerStatus>,
+    search_lock: Arc<tokio::sync::Mutex<()>>,
     _guard: Arc<AbortOnDrop>,
 }
 
 impl ServerHandle {
     pub fn status(&self) -> ServerStatus {
         self.status.borrow().clone()
+    }
+
+    /// Only one search at a time per server: the bots' answers carry no request id, so while one
+    /// search collects replies nobody else may send a query on this connection.
+    pub async fn lock_search(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.search_lock).lock_owned().await
     }
 
     pub fn watch_status(&self) -> watch::Receiver<ServerStatus> {
@@ -110,6 +117,7 @@ pub fn spawn(server: Server, accounts: Arc<Mutex<AccountStore>>) -> ServerHandle
         cmd_tx,
         events,
         status: status_rx,
+        search_lock: Arc::default(),
         _guard: Arc::new(AbortOnDrop(task.abort_handle())),
     }
 }
@@ -189,11 +197,11 @@ async fn session(
     authenticate(&mut c, &server.id, &server.auth, accounts).await?;
     backoff.reset();
     while cmd_rx.try_recv().is_ok() {} // drop commands queued for the previous connection
-    status.send_modify(|s| s.set_connected());
+    let me = c.nick.clone();
+    status.send_modify(|s| s.set_connected(&me));
     for ch in &spec.channels {
         c.join(ch).await?;
     }
-    let me = c.nick.clone();
     loop {
         tokio::select! {
             m = c.next_message() => {

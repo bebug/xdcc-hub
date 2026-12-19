@@ -52,7 +52,7 @@
           "name": "#packs",
           "search": {
             "command": "@search {query}",
-            "reply": "dcc_list"
+            "reply": "notice"
           },
           "result_pattern": "^#(?P<pack>\\d+)\\s+(?P<size>\\S+)\\s+(?P<name>.+)$"
         }

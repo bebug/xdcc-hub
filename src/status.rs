@@ -36,6 +36,8 @@ pub struct ServerStatus {
     pub channels: Vec<ChannelStatus>,
     /// How often the connection was (re)established after the first attempt.
     pub reconnects: u32,
+    /// Our nick on this server (known once connected).
+    pub nick: Option<String>,
 }
 
 /// Numeric replies that mean "JOIN refused" (params: `<nick> <channel> :<text>`).
@@ -58,6 +60,7 @@ impl ServerStatus {
                 })
                 .collect(),
             reconnects: 0,
+            nick: None,
         }
     }
 
@@ -73,8 +76,9 @@ impl ServerStatus {
     }
 
     /// Registered (and authenticated); JOINs are about to be sent.
-    pub fn set_connected(&mut self) {
+    pub fn set_connected(&mut self, nick: &str) {
         self.state = ConnState::Connected;
+        self.nick = Some(nick.to_string());
         self.error = None;
     }
 
@@ -188,7 +192,7 @@ mod tests {
     #[test]
     fn disconnect_and_reconnect_cycle() {
         let mut s = st();
-        s.set_connected();
+        s.set_connected("me");
         s.apply("me", &p(":me!u@h JOIN #a"));
         s.set_disconnected("connection reset");
         assert_eq!(s.state, ConnState::Disconnected);

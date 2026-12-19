@@ -15,6 +15,23 @@ use tokio::time::{Instant, timeout_at};
 /// How long to wait for a connection that is still joining its channels.
 const SETTLE_WAIT: Duration = Duration::from_secs(10);
 
+/// Does a message (`command` to `target`) count as an answer for a channel configured with
+/// `reply` mode? `to_me` = the target is our own nick.
+pub(crate) fn reply_applies(
+    reply: &str,
+    command: &str,
+    target: &str,
+    channel: &str,
+    to_me: bool,
+) -> bool {
+    match reply {
+        "channel" => target.eq_ignore_ascii_case(channel),
+        "notice" => to_me && command == "NOTICE",
+        "private" => to_me,
+        _ => false,
+    }
+}
+
 /// Search a single server: send the query to each *joined* channel, collect replies.
 ///
 /// `reply_window` is how long to keep collecting after the queries went out. Note: replies of
@@ -25,6 +42,8 @@ pub async fn search_server(
     query: &str,
     reply_window: Duration,
 ) -> Result<Vec<SearchResult>> {
+    // One search at a time per server (replies have no request id); queued searches wait here.
+    let _search_guard = h.lock_search().await;
     let status = h.wait_settled(SETTLE_WAIT).await;
     if status.state != ConnState::Connected {
         bail!(
@@ -50,6 +69,7 @@ pub async fn search_server(
         parsers.push((*ch, ResultParser::new(ch)?));
     }
 
+    let me = status.nick.clone().unwrap_or_default();
     let mut rx = h.subscribe(); // before sending, so no reply is missed
     for ch in &joined {
         let cmd = render_command(&ch.search.command, query);
@@ -64,20 +84,24 @@ pub async fn search_server(
             Ok(Err(RecvError::Lagged(_))) => continue,
             _ => break, // timeout or connection task gone: return what we have
         };
-        if m.command != "PRIVMSG" {
+        if m.command != "PRIVMSG" && m.command != "NOTICE" {
             continue;
         }
         let (Some(bot), Some(target), Some(text)) = (m.nick(), m.params.first(), m.params.get(1))
         else {
             continue;
         };
-        if let Some((ch, p)) = parsers
-            .iter()
-            .find(|(ch, _)| ch.name.eq_ignore_ascii_case(target))
-            && let Some(r) = p.parse(&server.id, &ch.name, bot, text)
-            && (!ch.search.match_query || matches_query(&r.name, query))
-        {
-            results.push(r);
+        let to_me = target.eq_ignore_ascii_case(&me);
+        for (ch, p) in &parsers {
+            if !reply_applies(&ch.search.reply, &m.command, target, &ch.name, to_me) {
+                continue;
+            }
+            if let Some(r) = p.parse(&server.id, &ch.name, bot, text)
+                && (!ch.search.match_query || matches_query(&r.name, query))
+            {
+                results.push(r);
+                break; // a private reply cannot be attributed to more than one channel
+            }
         }
     }
     Ok(dedupe(results))
@@ -118,6 +142,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::supervisor::tests::no_accounts;
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -243,6 +268,100 @@ mod tests {
         assert_eq!(a[0].name, "Alpha.File.mkv");
         assert_eq!(b.len(), 1, "{b:?}");
         assert_eq!(b[0].name, "Beta.File.mkv");
+    }
+
+    #[test]
+    fn reply_modes() {
+        // channel: only messages to that channel, never private ones
+        assert!(reply_applies("channel", "PRIVMSG", "#a", "#a", false));
+        assert!(reply_applies("channel", "NOTICE", "#A", "#a", false));
+        assert!(!reply_applies("channel", "NOTICE", "me", "#a", true));
+        assert!(!reply_applies("channel", "PRIVMSG", "#b", "#a", false));
+        // notice: only NOTICEs to our nick
+        assert!(reply_applies("notice", "NOTICE", "me", "#a", true));
+        assert!(!reply_applies("notice", "PRIVMSG", "me", "#a", true));
+        assert!(!reply_applies("notice", "NOTICE", "#a", "#a", false));
+        // private: PRIVMSG or NOTICE to our nick, nothing from the channel
+        assert!(reply_applies("private", "PRIVMSG", "me", "#a", true));
+        assert!(reply_applies("private", "NOTICE", "me", "#a", true));
+        assert!(!reply_applies("private", "PRIVMSG", "#a", "#a", false));
+    }
+
+    /// Bot answers per NOTICE to our nick; chatter in the channel (other users' searches) is ignored.
+    #[tokio::test]
+    async fn notice_mode_reads_private_notices_only() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            while let Some(line) = r.next_line().await.unwrap() {
+                if line.starts_with("NICK") {
+                    w.write_all(b":s 001 me :hi\r\n").await.unwrap();
+                } else if line == "JOIN #a" {
+                    w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
+                } else if line == "PRIVMSG #a :@find mkv" {
+                    let l = ":Bot!b@h NOTICE me :xdcc send #1 [1MB] mine.mkv\r\n\
+                             :Bot!b@h PRIVMSG #a :xdcc send #2 [2MB] public.mkv\r\n\
+                             :Bot!b@h PRIVMSG me :xdcc send #3 [3MB] private-msg.mkv\r\n";
+                    w.write_all(l.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let mut c = cfg(port, "me");
+        c.servers[0].channels[0].search.reply = "notice".into();
+        let hub = Hub::start(&c.servers, &no_accounts());
+        let r = search_server(
+            hub.get("fake").unwrap(),
+            &c.servers[0],
+            "mkv",
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].name, "mine.mkv");
+        assert_eq!(r[0].channel, "#a");
+    }
+
+    /// The second search must wait until the first one is done (no overlapping query windows).
+    #[tokio::test]
+    async fn searches_on_one_server_are_serialized() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let o2 = Arc::clone(&order);
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            while let Some(line) = r.next_line().await.unwrap() {
+                if line.starts_with("NICK") {
+                    w.write_all(b":s 001 me :hi\r\n").await.unwrap();
+                } else if line == "JOIN #a" {
+                    w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
+                } else if let Some(q) = line.strip_prefix("PRIVMSG #a :@find ") {
+                    o2.lock()
+                        .unwrap()
+                        .push(format!("{q}@{:?}", std::time::Instant::now()));
+                }
+            }
+        });
+        let c = cfg(port, "me");
+        let hub = Hub::start(&c.servers, &no_accounts());
+        let h = hub.get("fake").unwrap();
+        let t0 = std::time::Instant::now();
+        let _ = tokio::join!(
+            search_server(h, &c.servers[0], "one", Duration::from_millis(400)),
+            search_server(h, &c.servers[0], "two", Duration::from_millis(400)),
+        );
+        assert!(
+            t0.elapsed() >= Duration::from_millis(800),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert_eq!(order.lock().unwrap().len(), 2);
     }
 
     /// A channel the server refuses (474) is skipped, and if nothing is joined we get an error.

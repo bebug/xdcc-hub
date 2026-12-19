@@ -67,6 +67,8 @@ pub struct Channel {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Search {
     pub command: String,
+    /// Where the bot answers: `channel` (message in the channel), `notice` (NOTICE to our nick)
+    /// or `private` (PRIVMSG or NOTICE to our nick).
     pub reply: String,
     /// Keep only results whose name contains every query word. Protects against replies the
     /// bots send to OTHER users' searches in the same channel. Default: on.
@@ -131,7 +133,13 @@ impl Config {
                         s.id, ch.name
                     ));
                 }
-                if !["channel", "dcc_list"].contains(&ch.search.reply.as_str()) {
+                if ch.search.reply == "dcc_list" {
+                    return bad(format!(
+                        "{}/{}: reply 'dcc_list' is not supported yet (use channel, notice or private)",
+                        s.id, ch.name
+                    ));
+                }
+                if !["channel", "notice", "private"].contains(&ch.search.reply.as_str()) {
                     return bad(format!(
                         "{}/{}: unknown reply '{}'",
                         s.id, ch.name, ch.search.reply
