@@ -7,10 +7,13 @@ use crate::search::SearchResult;
 use crate::transfer::fetch_pack;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::get;
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -131,6 +134,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/search", get(search))
         .route("/api/downloads", get(list_downloads).post(create_download))
         .route("/api/downloads/{id}", get(get_download))
+        .route("/api/events", get(events))
         .with_state(state)
 }
 
@@ -159,6 +163,34 @@ async fn search(
     }
     let results = search_all(&st.cfg.servers, &q, st.search_window).await;
     Ok(Json(SearchResponse { query: q, results }))
+}
+
+fn to_event(d: &DownloadInfo) -> Result<Event, Infallible> {
+    Ok(Event::default()
+        .event("download")
+        .json_data(d)
+        .unwrap_or_else(|_| Event::default().comment("serialize error")))
+}
+
+/// Server-sent events: one `download` event per state change (JSON `DownloadInfo`).
+/// Starts with a snapshot of all known downloads.
+async fn events(
+    State(st): State<AppState>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    // Subscribe before taking the snapshot so no update is lost.
+    let rx = st.events.subscribe();
+    let snapshot: Vec<DownloadInfo> = st.downloads.lock().unwrap().values().cloned().collect();
+    let first = futures_util::stream::iter(snapshot.into_iter().map(|d| to_event(&d)));
+    let live = futures_util::stream::unfold(rx, move |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(d) => return Some((to_event(&d), rx)),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(first.chain(live)).keep_alive(KeepAlive::default())
 }
 
 #[derive(Deserialize)]
@@ -256,6 +288,39 @@ mod tests {
         assert_eq!((s, b.as_str()), (StatusCode::OK, "[]"));
         let (s, _) = get_req(router(st), "/api/downloads/7").await;
         assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn sse_snapshot_then_live() {
+        let st = empty_state();
+        let mk = |id, received| DownloadInfo {
+            id,
+            server: "s".into(),
+            bot: "B".into(),
+            pack: 1,
+            status: Status::Running,
+            received,
+            total: 100,
+            file: None,
+            error: None,
+        };
+        st.downloads.lock().unwrap().insert(1, mk(1, 10));
+        let r = router(st.clone())
+            .oneshot(Request::get("/api/events").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.headers()["content-type"], "text/event-stream");
+        let mut s = r.into_body().into_data_stream();
+        let a = s.next().await.unwrap().unwrap();
+        let a = String::from_utf8_lossy(&a).into_owned();
+        assert!(
+            a.contains("event: download") && a.contains(r#""received":10"#),
+            "{a}"
+        );
+        st.events.send(mk(1, 50)).unwrap();
+        let b = s.next().await.unwrap().unwrap();
+        let b = String::from_utf8_lossy(&b).into_owned();
+        assert!(b.contains(r#""received":50"#), "{b}");
     }
 
     #[tokio::test]
