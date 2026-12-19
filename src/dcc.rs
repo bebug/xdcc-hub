@@ -1,6 +1,12 @@
 //! DCC SEND offer parsing (CTCP payload) and filename sanitising.
 
-use std::net::{IpAddr, Ipv4Addr};
+use anyhow::{Context, Result, bail};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DccSend {
@@ -71,9 +77,145 @@ pub fn sanitize_filename(name: &str) -> Option<String> {
     (!clean.is_empty()).then_some(clean)
 }
 
+/// Download progress snapshot (`total` is 0 if the sender didn't announce a size).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub received: u64,
+    pub total: u64,
+}
+
+/// Active DCC download: connect to the sender, stream to `<dir>/<name>.part`, send 32-bit
+/// big-endian ACKs of the (wrapping) byte count, rename on completion. Returns the final path.
+pub async fn download(
+    offer: &DccSend,
+    dir: &Path,
+    progress: &watch::Sender<Progress>,
+) -> Result<PathBuf> {
+    if offer.is_passive() {
+        bail!("passive DCC not supported yet");
+    }
+    tokio::fs::create_dir_all(dir).await?;
+    let final_path = dir.join(&offer.filename);
+    let part_path = dir.join(format!("{}.part", offer.filename));
+    let mut stream = TcpStream::connect(SocketAddr::new(offer.ip, offer.port))
+        .await
+        .context("DCC connect")?;
+    let mut file = File::create(&part_path).await?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut received: u64 = 0;
+    let _ = progress.send(Progress {
+        received,
+        total: offer.size,
+    });
+    while offer.size == 0 || received < offer.size {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n]).await?;
+        received += n as u64;
+        // ACK failures after the sender is done are harmless; ignore them.
+        let _ = stream.write_all(&(received as u32).to_be_bytes()).await;
+        let _ = progress.send(Progress {
+            received,
+            total: offer.size,
+        });
+    }
+    file.flush().await?;
+    drop(file);
+    if offer.size != 0 && received != offer.size {
+        bail!("incomplete transfer: {received} of {} bytes", offer.size);
+    }
+    tokio::fs::rename(&part_path, &final_path).await?;
+    Ok(final_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("xdcc-hub-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn offer(port: u16, name: &str, size: u64) -> DccSend {
+        DccSend {
+            filename: name.into(),
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            size,
+            token: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_and_acks() {
+        use tokio::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let sent = data.clone();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            s.write_all(&sent).await.unwrap();
+            // Read ACKs until the last one equals the total length (u32 BE).
+            let mut acc = Vec::new();
+            let mut b = [0u8; 4096];
+            loop {
+                let n = s.read(&mut b).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&b[..n]);
+                let k = acc.len() - acc.len() % 4;
+                if k >= 4 {
+                    let last = u32::from_be_bytes(acc[k - 4..k].try_into().unwrap());
+                    if last as usize == sent.len() {
+                        return last;
+                    }
+                }
+            }
+            0
+        });
+        let dir = tmpdir("dl");
+        let (tx, rx) = watch::channel(Progress::default());
+        let p = download(&offer(port, "f.bin", data.len() as u64), &dir, &tx)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), data);
+        assert_eq!(
+            *rx.borrow(),
+            Progress {
+                received: 200_000,
+                total: 200_000
+            }
+        );
+        assert_eq!(srv.await.unwrap(), 200_000);
+        assert!(!dir.join("f.bin.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn incomplete_transfer_fails() {
+        use tokio::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            s.write_all(&[1u8; 10]).await.unwrap();
+        });
+        let dir = tmpdir("inc");
+        let (tx, _rx) = watch::channel(Progress::default());
+        assert!(
+            download(&offer(port, "x.bin", 100), &dir, &tx)
+                .await
+                .is_err()
+        );
+        assert!(!dir.join("x.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_u32_ip() {
