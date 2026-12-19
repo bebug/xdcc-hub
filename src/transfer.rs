@@ -1,6 +1,9 @@
 //! Request a pack from a bot over the persistent IRC connection and download it via DCC.
 
-use crate::dcc::{DccSend, Progress, ctcp_payload, download, parse_dcc_send};
+use crate::dcc::{
+    DccSend, PassiveCfg, Progress, bind_in_range, ctcp_payload, download, download_passive,
+    parse_dcc_send, passive_reply,
+};
 use crate::irc::Message;
 use crate::search::strip_formatting;
 use crate::status::ConnState;
@@ -50,6 +53,7 @@ pub fn classify_note(text: &str) -> Option<BotNote> {
 ///
 /// While waiting, queue messages of the bot are forwarded to `notes` (for the UI). A clear
 /// refusal by the bot ends the wait with an error.
+#[allow(clippy::too_many_arguments)] // one call site in the app; a struct would only add noise
 pub async fn fetch_pack(
     h: &ServerHandle,
     bot: &str,
@@ -58,6 +62,7 @@ pub async fn fetch_pack(
     offer_wait: Duration,
     progress: &watch::Sender<Progress>,
     notes: &mpsc::UnboundedSender<String>,
+    passive: &PassiveCfg,
 ) -> Result<PathBuf> {
     let status = h.wait_settled(Duration::from_secs(10)).await;
     if status.state != ConnState::Connected {
@@ -71,7 +76,17 @@ pub async fn fetch_pack(
     let cmd = format!("xdcc send #{pack}");
     h.send(Message::new("PRIVMSG", &[bot, &cmd])).await?;
     let offer = wait_for_offer(&mut rx, bot, &me, offer_wait, notes).await?;
-    tracing::info!(file = %offer.filename, size = offer.size, "DCC offer");
+    tracing::info!(file = %offer.filename, size = offer.size, passive = offer.is_passive(), "DCC offer");
+    if offer.is_passive() {
+        // The bot cannot connect out (NAT/firewall): we listen and tell it where.
+        let ip = passive.ip.context(
+            "the bot offered PASSIVE DCC: set download.passive_ip (your public IPv4) and forward download.passive_ports",
+        )?;
+        let listener = bind_in_range(&passive.ports).await?;
+        let port = listener.local_addr()?.port();
+        h.send(passive_reply(bot, &offer, ip, port)).await?;
+        return download_passive(&offer, listener, passive.accept_timeout, dir, progress).await;
+    }
     download(&offer, dir, progress).await
 }
 
@@ -128,6 +143,14 @@ pub(crate) mod tests {
     use crate::supervisor::{Hub, tests::no_accounts, tests::server_json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    fn no_passive() -> PassiveCfg {
+        PassiveCfg {
+            ip: None,
+            ports: 47200..=47210,
+            accept_timeout: Duration::from_secs(5),
+        }
+    }
 
     #[test]
     fn classify_bot_messages() {
@@ -216,9 +239,18 @@ pub(crate) mod tests {
         let (tx, _rx) = watch::channel(Progress::default());
         let (ntx, mut nrx) = mpsc::unbounded_channel();
         // much longer than the bot's delay: we must be waiting, not timing out
-        let p = fetch_pack(h, "Bot", 1, &dir, Duration::from_secs(10), &tx, &ntx)
-            .await
-            .unwrap();
+        let p = fetch_pack(
+            h,
+            "Bot",
+            1,
+            &dir,
+            Duration::from_secs(10),
+            &tx,
+            &ntx,
+            &no_passive(),
+        )
+        .await
+        .unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), data);
         let note = nrx.try_recv().expect("queue note forwarded");
         assert!(note.contains("position 2"), "{note}");
@@ -245,6 +277,7 @@ pub(crate) mod tests {
             Duration::from_secs(60),
             &tx,
             &ntx,
+            &no_passive(),
         )
         .await
         .unwrap_err();
@@ -279,10 +312,171 @@ pub(crate) mod tests {
             Duration::from_millis(400),
             &tx,
             &ntx,
+            &no_passive(),
         )
         .await
         .unwrap_err();
         assert!(e.to_string().contains("no DCC offer"), "{e}");
+    }
+
+    /// Fake IRC server + passive bot: it offers `DCC SEND file.bin 0 0 <size> 77`, waits for OUR
+    /// reply (our ip/port + its token) and then connects to us and pushes the data.
+    async fn fake_passive_bot() -> (u16, Vec<u8>, tokio::sync::oneshot::Receiver<String>) {
+        let data: Vec<u8> = (0..7000u32).map(|i| (i % 241) as u8).collect();
+        let d2 = data.clone();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<String>();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let size = data.len();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            let mut reply_tx = Some(reply_tx);
+            while let Some(line) = r.next_line().await.unwrap() {
+                if line.starts_with("NICK") {
+                    w.write_all(b":s 001 me :hi\r\n").await.unwrap();
+                } else if line == "JOIN #a" {
+                    w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
+                } else if line == "PRIVMSG Bot :xdcc send #1" {
+                    let offer =
+                        format!(":Bot!b@h PRIVMSG me :\x01DCC SEND file.bin 0 0 {size} 77\x01\r\n");
+                    w.write_all(offer.as_bytes()).await.unwrap();
+                } else if let Some(rest) = line.strip_prefix("PRIVMSG Bot :\x01DCC SEND ") {
+                    // file.bin <ip> <port> <size> <token>\x01
+                    let rest = rest.trim_end_matches('\x01').to_string();
+                    let f: Vec<&str> = rest.split(' ').collect();
+                    let addr = format!(
+                        "{}:{}",
+                        std::net::Ipv4Addr::from(f[1].parse::<u32>().unwrap()),
+                        f[2]
+                    );
+                    let data = d2.clone();
+                    tokio::spawn(async move {
+                        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+                        c.write_all(&data).await.unwrap();
+                        let mut b = [0u8; 4];
+                        let _ = tokio::io::AsyncReadExt::read(&mut c, &mut b).await;
+                    });
+                    if let Some(t) = reply_tx.take() {
+                        let _ = t.send(rest);
+                    }
+                }
+            }
+        });
+        (port, data, reply_rx)
+    }
+
+    #[tokio::test]
+    async fn passive_dcc_we_listen_and_the_bot_connects() {
+        let (port, data, reply) = fake_passive_bot().await;
+        let hub = Hub::start(&[server_json(port, "me", &["#a"])], &no_accounts());
+        let dir = std::env::temp_dir().join(format!("xh-pass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = PassiveCfg {
+            ip: Some(std::net::Ipv4Addr::LOCALHOST),
+            ports: 47220..=47230,
+            accept_timeout: Duration::from_secs(5),
+        };
+        let (tx, rx) = watch::channel(Progress::default());
+        let (ntx, _nrx) = mpsc::unbounded_channel();
+        let p = fetch_pack(
+            hub.get("t").unwrap(),
+            "Bot",
+            1,
+            &dir,
+            Duration::from_secs(10),
+            &tx,
+            &ntx,
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), data);
+        assert_eq!(rx.borrow().received, data.len() as u64);
+        // what we told the bot: our address, a port from the range, size and ITS token
+        let r = reply.await.unwrap();
+        let f: Vec<&str> = r.split(' ').collect();
+        assert_eq!(f[0], "file.bin");
+        assert_eq!(f[1], u32::from(std::net::Ipv4Addr::LOCALHOST).to_string());
+        assert!(
+            (47220..=47230).contains(&f[2].parse::<u16>().unwrap()),
+            "{r}"
+        );
+        assert_eq!((f[3], f[4]), ("7000", "77"), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn passive_offer_without_passive_ip_explains_what_to_configure() {
+        let (port, _data, _reply) = fake_passive_bot().await;
+        let hub = Hub::start(&[server_json(port, "me", &["#a"])], &no_accounts());
+        let (tx, _rx) = watch::channel(Progress::default());
+        let (ntx, _nrx) = mpsc::unbounded_channel();
+        let e = fetch_pack(
+            hub.get("t").unwrap(),
+            "Bot",
+            1,
+            &std::env::temp_dir().join("xh-pass-noip"),
+            Duration::from_secs(10),
+            &tx,
+            &ntx,
+            &no_passive(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("download.passive_ip"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn passive_bot_that_never_connects_times_out() {
+        // bot offers passive but ignores our reply (reply_rx unused, but the fake DOES connect...)
+        // -> use a server that never sends the offer's follow-up: simulate by a closed listener timeout
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let offer = DccSend {
+            filename: "f.bin".into(),
+            ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            port: 0,
+            size: 10,
+            token: Some("1".into()),
+        };
+        let (tx, _rx) = watch::channel(Progress::default());
+        let e = download_passive(
+            &offer,
+            l,
+            Duration::from_millis(300),
+            &std::env::temp_dir().join("xh-pass-to"),
+            &tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("did not connect"), "{e:#}");
+    }
+
+    #[test]
+    fn passive_reply_format() {
+        let offer = DccSend {
+            filename: "my file.bin".into(),
+            ip: std::net::Ipv4Addr::UNSPECIFIED.into(),
+            port: 0,
+            size: 123,
+            token: Some("tok9".into()),
+        };
+        let m = passive_reply(
+            "Bot",
+            &offer,
+            std::net::Ipv4Addr::new(203, 0, 113, 5),
+            49160,
+        );
+        assert_eq!(m.command, "PRIVMSG");
+        assert_eq!(m.params[0], "Bot");
+        assert_eq!(
+            m.params[1],
+            format!(
+                "\x01DCC SEND \"my file.bin\" {} 49160 123 tok9\x01",
+                0xCB007105u32
+            )
+        );
     }
 
     /// Needs the local testbed on :6667 (`cargo test -- --ignored --test-threads=1`):
@@ -301,9 +495,18 @@ pub(crate) mod tests {
         for _ in 0..2 {
             let (tx, rx) = watch::channel(Progress::default());
             let (ntx, _nrx) = mpsc::unbounded_channel();
-            let p = fetch_pack(h, "MusicBot", 2, &dir, Duration::from_secs(10), &tx, &ntx)
-                .await
-                .unwrap();
+            let p = fetch_pack(
+                h,
+                "MusicBot",
+                2,
+                &dir,
+                Duration::from_secs(10),
+                &tx,
+                &ntx,
+                &no_passive(),
+            )
+            .await
+            .unwrap();
             assert_eq!(std::fs::metadata(&p).unwrap().len(), 4_000_000);
             assert_eq!(rx.borrow().received, 4_000_000);
         }

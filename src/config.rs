@@ -23,12 +23,59 @@ pub struct Config {
 pub struct DownloadSettings {
     /// How long to wait for the bot's DCC offer (bots often have long queues). Default 30 min.
     pub offer_wait_ms: u64,
+    /// Your public IPv4 address, needed when a bot offers PASSIVE DCC (we listen, the bot connects).
+    pub passive_ip: Option<String>,
+    /// Port range we listen on for passive DCC, e.g. "49152-49199". Forward it on your router.
+    pub passive_ports: String,
+    /// How long we wait for the bot to connect to us in a passive transfer.
+    pub passive_accept_secs: u64,
+}
+
+impl DownloadSettings {
+    /// Parsed passive-DCC settings (validated in `Config::validate`).
+    pub fn passive(&self) -> Result<crate::dcc::PassiveCfg, String> {
+        let ip = match self.passive_ip.as_deref() {
+            None | Some("") => None,
+            Some(s) => Some(
+                s.parse::<std::net::Ipv4Addr>()
+                    .map_err(|_| format!("passive_ip '{s}' is not an IPv4 address"))?,
+            ),
+        };
+        let (a, b) = self.passive_ports.split_once('-').ok_or_else(|| {
+            format!(
+                "passive_ports '{}' must look like 49152-49199",
+                self.passive_ports
+            )
+        })?;
+        let (a, b): (u16, u16) = (
+            a.trim()
+                .parse()
+                .map_err(|_| "passive_ports: bad start port".to_string())?,
+            b.trim()
+                .parse()
+                .map_err(|_| "passive_ports: bad end port".to_string())?,
+        );
+        if a == 0 || a > b {
+            return Err(format!(
+                "passive_ports '{}': start must be 1..=end",
+                self.passive_ports
+            ));
+        }
+        Ok(crate::dcc::PassiveCfg {
+            ip,
+            ports: a..=b,
+            accept_timeout: Duration::from_secs(self.passive_accept_secs.max(1)),
+        })
+    }
 }
 
 impl Default for DownloadSettings {
     fn default() -> Self {
         Self {
             offer_wait_ms: 30 * 60 * 1000,
+            passive_ip: None,
+            passive_ports: "49152-49199".into(),
+            passive_accept_secs: 120,
         }
     }
 }
@@ -152,6 +199,9 @@ impl Config {
         if t.first_wait_ms == 0 || t.idle_ms == 0 || t.max_ms == 0 || t.max_queued == 0 {
             return bad("search: first_wait_ms, idle_ms, max_ms and max_queued must be > 0".into());
         }
+        if let Err(e) = self.download.passive() {
+            return bad(format!("download: {e}"));
+        }
         if self.download.offer_wait_ms == 0 {
             return bad("download.offer_wait_ms must be > 0".into());
         }
@@ -255,5 +305,28 @@ mod tests {
         assert!(matches!(Config::parse(&bad), Err(ConfigError::Invalid(_))));
         let bad = EXAMPLE.replacen("@find {query}", "@find", 1);
         assert!(Config::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn passive_settings_are_validated() {
+        let mini = |extra: &str| {
+            format!(
+                r##"{{"download_dir":"d","download":{{{extra}}},"servers":[{{"id":"a","host":"h","port":1,"nick":"n",
+                "channels":[{{"name":"#a","search":{{"command":"@f {{query}}","reply":"channel"}},
+                "result_pattern":"(?P<pack>\\d+) (?P<size>\\S+) (?P<name>.+)"}}]}}]}}"##
+            )
+        };
+        assert!(
+            Config::parse(&mini(
+                r#""passive_ip":"203.0.113.5","passive_ports":"49200-49210""#
+            ))
+            .is_ok()
+        );
+        assert!(Config::parse(&mini(r#""passive_ip":"example.com""#)).is_err());
+        assert!(Config::parse(&mini(r#""passive_ports":"49200""#)).is_err());
+        assert!(Config::parse(&mini(r#""passive_ports":"50000-49000""#)).is_err());
+        assert!(Config::parse(&mini(r#""passive_ports":"0-10""#)).is_err());
+        let c = Config::parse(&mini("")).unwrap();
+        assert!(c.download.passive().unwrap().ip.is_none());
     }
 }

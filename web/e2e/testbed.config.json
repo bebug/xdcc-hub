@@ -38,6 +38,14 @@
             "reply": "channel"
           },
           "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        },
+        {
+          "name": "#passive",
+          "search": {
+            "command": "@find {query}",
+            "reply": "channel"
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
         }
       ]
     },
@@ -63,5 +71,10 @@
     "idle_ms": 1500,
     "max_ms": 8000,
     "max_queued": 10
+  },
+  "download": {
+    "passive_ip": "127.0.0.1",
+    "passive_ports": "47300-47310",
+    "passive_accept_secs": 10
   }
 }

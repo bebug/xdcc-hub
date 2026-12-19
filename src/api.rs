@@ -92,6 +92,7 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     pub search_window: Duration,
     pub offer_wait: Duration,
+    passive: crate::dcc::PassiveCfg,
     downloads: Arc<Mutex<BTreeMap<u64, DownloadInfo>>>,
     next_id: Arc<AtomicU64>,
     aborts: Arc<Mutex<BTreeMap<u64, tokio::task::AbortHandle>>>,
@@ -153,6 +154,10 @@ impl AppState {
         let hub = Hub::start(&cfg.servers, &accounts);
         let status_events = broadcast::channel(256).0;
         let offer_wait = Duration::from_millis(cfg.download.offer_wait_ms);
+        let passive = cfg
+            .download
+            .passive()
+            .expect("validated by Config::validate");
         for h in hub.handles() {
             // forward every status change of this server to the SSE stream
             let mut rx = h.watch_status();
@@ -168,6 +173,7 @@ impl AppState {
             cfg: Arc::new(cfg),
             search_window: Duration::from_secs(4),
             offer_wait,
+            passive,
             downloads: Arc::default(),
             next_id: Arc::new(AtomicU64::new(1)),
             aborts: Arc::default(),
@@ -317,9 +323,10 @@ impl AppState {
             let (tx, mut rx) = watch::channel(Progress::default());
             let dir = std::path::PathBuf::from(&st.cfg.download_dir);
             let offer_wait = st.offer_wait;
+            let passive = st.passive.clone();
             let (ntx, mut nrx) = tokio::sync::mpsc::unbounded_channel::<String>();
             let fetch = tokio::spawn(async move {
-                fetch_pack(&handle, &bot, pack, &dir, offer_wait, &tx, &ntx).await
+                fetch_pack(&handle, &bot, pack, &dir, offer_wait, &tx, &ntx, &passive).await
             });
             // queue messages of the bot ("position 3 of 7") -> status "queued" + note
             let st_notes = st.clone();

@@ -92,14 +92,46 @@ pub async fn download(
     progress: &watch::Sender<Progress>,
 ) -> Result<PathBuf> {
     if offer.is_passive() {
-        bail!("passive DCC not supported yet");
+        bail!("passive offer: use download_passive");
     }
+    let stream = TcpStream::connect(SocketAddr::new(offer.ip, offer.port))
+        .await
+        .context("DCC connect")?;
+    receive(stream, offer, dir, progress).await
+}
+
+/// Passive (reverse) DCC: we listen, the bot connects to us. Accepts exactly ONE connection
+/// within `accept_timeout`, then receives like an active transfer.
+pub async fn download_passive(
+    offer: &DccSend,
+    listener: tokio::net::TcpListener,
+    accept_timeout: std::time::Duration,
+    dir: &Path,
+    progress: &watch::Sender<Progress>,
+) -> Result<PathBuf> {
+    let (stream, peer) = tokio::time::timeout(accept_timeout, listener.accept())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "the bot did not connect to our port within {} s (port forwarding / passive_ip correct?)",
+                accept_timeout.as_secs()
+            )
+        })?
+        .context("accept passive DCC connection")?;
+    drop(listener); // one connection only
+    tracing::info!(%peer, "passive DCC connection");
+    receive(stream, offer, dir, progress).await
+}
+
+async fn receive(
+    mut stream: TcpStream,
+    offer: &DccSend,
+    dir: &Path,
+    progress: &watch::Sender<Progress>,
+) -> Result<PathBuf> {
     tokio::fs::create_dir_all(dir).await?;
     let final_path = dir.join(&offer.filename);
     let part_path = dir.join(format!("{}.part", offer.filename));
-    let mut stream = TcpStream::connect(SocketAddr::new(offer.ip, offer.port))
-        .await
-        .context("DCC connect")?;
     let mut file = File::create(&part_path).await?;
     // Removes the .part file if we bail out or the task is cancelled (dropped).
     let mut guard = PartGuard(Some(part_path.clone()));
@@ -142,6 +174,47 @@ impl Drop for PartGuard {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// Where to listen for passive DCC and which address to tell the bot.
+#[derive(Debug, Clone)]
+pub struct PassiveCfg {
+    /// Our public IPv4 as the bot must reach it. `None` = passive DCC unavailable.
+    pub ip: Option<Ipv4Addr>,
+    pub ports: std::ops::RangeInclusive<u16>,
+    pub accept_timeout: std::time::Duration,
+}
+
+/// Listen on the first free port of `ports` (all interfaces).
+pub async fn bind_in_range(
+    ports: &std::ops::RangeInclusive<u16>,
+) -> Result<tokio::net::TcpListener> {
+    for p in ports.clone() {
+        if let Ok(l) = tokio::net::TcpListener::bind(("0.0.0.0", p)).await {
+            return Ok(l);
+        }
+    }
+    bail!(
+        "no free port in download.passive_ports ({}-{})",
+        ports.start(),
+        ports.end()
+    )
+}
+
+/// Our answer to a passive offer: the same DCC SEND with our address, port and the bot's token.
+pub fn passive_reply(bot: &str, offer: &DccSend, ip: Ipv4Addr, port: u16) -> crate::irc::Message {
+    let name = if offer.filename.contains(' ') {
+        format!("\"{}\"", offer.filename)
+    } else {
+        offer.filename.clone()
+    };
+    let token = offer.token.as_deref().unwrap_or("0");
+    let text = format!(
+        "\x01DCC SEND {name} {} {port} {} {token}\x01",
+        u32::from(ip),
+        offer.size
+    );
+    crate::irc::Message::new("PRIVMSG", &[bot, &text])
 }
 
 #[cfg(test)]

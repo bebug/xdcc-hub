@@ -64,5 +64,11 @@
     "idle_ms": 5000,
     "max_ms": 45000,
     "max_queued": 10
+  },
+  "download": {
+    "offer_wait_ms": 1800000,
+    "passive_ip": null,
+    "passive_ports": "49152-49199",
+    "passive_accept_secs": 120
   }
 }
