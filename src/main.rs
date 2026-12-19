@@ -12,6 +12,7 @@ mod irc;
 mod livesearch;
 mod search;
 mod static_files;
+mod status;
 mod supervisor;
 mod transfer;
 
