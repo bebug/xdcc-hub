@@ -72,7 +72,3 @@ cd web && npx playwright test                 # end-to-end in the browser (see w
 
 The local test bed (Ergo IRC server plus fake XDCC bots) is part of the repo in [`testenv/`](testenv/README.md):
 run `testenv/setup.sh` once (downloads Ergo), then `testenv/start-testbed.sh`. Nothing is tested against real networks.
-
-## Project status
-
-Architecture, decisions, roadmap and run log: [`PROJECT.md`](PROJECT.md) (German).

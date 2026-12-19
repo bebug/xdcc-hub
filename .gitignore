@@ -4,3 +4,6 @@ config.json
 .env
 accounts.json
 web/screens/
+
+# Local agent/working notes (personal, not for other developers)
+/PROJECT.md
