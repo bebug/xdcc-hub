@@ -33,6 +33,7 @@ python3 testenv/smoke.py    # sanity check: search + DCC download of 4,000,000 b
 | FlakyBot | `#flaky` | cuts the first transfer of a file after 1.5 MB (`XDCC_DROP_AT`); supports RESUME |
 | NoResumeBot | `#noresume` | same, but ignores `DCC RESUME` (`XDCC_NORESUME=1`) |
 | RiskyBot | `#risky` | executable-looking names (`.mp4.exe`, `.msi`) next to a harmless `.jpg` (security tests) |
+| EicarBot | `#eicar` | one file that is the harmless EICAR test virus, one clean file (virus scan tests, see `clamd.sh`) |
 | SlowBot | `#slow` | 4 MB at 200 kB/s (~20 s), for cancel tests |
 
 Bot environment variables: `XDCC_RATE` (bytes/s throttle, e.g. for cancel tests), `XDCC_REPLY=notice|private`
@@ -49,3 +50,10 @@ cargo run --release -- web/e2e/testbed.config.json 127.0.0.1:8080
 
 For TLS use `"port": 6697, "tls": true, "tls_ca_file": "<repo>/testenv/.ergo/main/fullchain.pem"`.
 Logs: `testenv/.logs/`.
+
+## Virus scan tests (optional)
+
+`testenv/clamd.sh start` runs a private ClamAV daemon as your user (socket `testenv/.clamd/clamd.sock`,
+needs the ClamAV packages and a signature database in `/var/lib/clamav`; no root, the system service need not
+run). Then `cargo test -- --ignored --test-threads=1` includes the live scan test and
+`npx playwright test e2e/scan.e2e.js` runs against it (the test skips itself when the socket is missing).

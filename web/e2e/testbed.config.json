@@ -77,6 +77,13 @@
             "reply": "channel"
           },
           "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        },
+        {
+          "name": "#eicar",
+          "search": {
+            "reply": "channel"
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
         }
       ]
     },

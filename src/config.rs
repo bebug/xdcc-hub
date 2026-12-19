@@ -67,6 +67,8 @@ pub struct DownloadSettings {
     /// Executable file types (exe, bat, apk, double extensions like film.mp4.exe ...): `warn`
     /// (UI marks them red and asks first, default) or `block` (refused when the bot offers them).
     pub risky_files: String,
+    /// Optional virus scan of finished downloads with ClamAV (off by default).
+    pub scan: crate::scan::ScanSettings,
 }
 
 impl DownloadSettings {
@@ -140,6 +142,7 @@ impl Default for DownloadSettings {
             resume: true,
             resume_wait_secs: 10,
             risky_files: "warn".into(),
+            scan: Default::default(),
         }
     }
 }
@@ -353,6 +356,9 @@ impl Config {
             return bad(format!("download: {e}"));
         }
         let d = &self.download;
+        if let Err(e) = d.scan.validate() {
+            return bad(e);
+        }
         if crate::risk::RiskyMode::parse(&d.risky_files).is_none() {
             return bad(format!(
                 "download.risky_files must be \"warn\" or \"block\", not '{}'",

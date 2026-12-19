@@ -23,6 +23,7 @@ what it deliberately does not, and how to run it sensibly.
 | Command injection into IRC through a search query or bot nick | CR, LF and NUL are rejected by the API and removed by the IRC serializer, so one message is always one line. |
 | Executables disguised as media (`film.mp4.exe`) | File names with executable types or media-looking double extensions are flagged in the results (red) and the UI asks before downloading. `download.risky_files = "block"` refuses such offers outright. Files are never created executable (mode 0644). |
 | Browser-side tricks | Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a Content-Security-Policy that only allows the app's own scripts, styles and connections. File downloads are `application/octet-stream` attachments with an ASCII-safe `Content-Disposition` (plus RFC 5987 UTF-8 name). |
+| Known malware in a download | Optional ClamAV scan of every finished file (`download.scan.enabled`, off by default): infected files are deleted or quarantined and the download fails; clean files are marked. |
 | Stale files | The cleanup job deletes files in `download_dir` after `retention_secs` (default 1 hour). |
 
 ## Recommendations
@@ -45,7 +46,9 @@ what it deliberately does not, and how to run it sensibly.
   a ~0.7 s delay per failed attempt, password in clear text on the wire (no TLS in the app itself).
 - **No Host-header check:** a DNS-rebinding attack from a web page in your browser is only stopped when
   `web_auth` is on (the browser does not send your credentials to the attacker's name).
-- **No virus scanning.** The executable warning is based on the file name only; archives and documents can
+- **Virus scanning is optional and signature based** (`download.scan`, ClamAV): it finds known malware only,
+  skips files above `scan.max_size_mb` and, with the default `on_error: allow`, keeps files it could not scan
+  (marked "not scanned"). The executable warning is based on the file name only; archives and documents can
   be malicious as well.
 - **DCC transfers are not encrypted** (SDCC is not supported); IRC traffic is encrypted with `tls: true`.
 - The passive DCC listener accepts one connection from any address within the accept window; it does not

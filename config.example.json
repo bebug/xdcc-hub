@@ -77,7 +77,15 @@
     "max_parallel_downloads": 8,
     "resume": true,
     "resume_wait_secs": 10,
-    "risky_files": "warn"
+    "risky_files": "warn",
+    "scan": {
+      "enabled": false,
+      "clamd": "/var/run/clamav/clamd.ctl",
+      "max_size_mb": 25,
+      "timeout_secs": 300,
+      "on_infected": "delete",
+      "on_error": "allow"
+    }
   },
   "bind": "127.0.0.1:8080",
   "web_auth": {

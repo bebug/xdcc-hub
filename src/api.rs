@@ -28,6 +28,8 @@ pub enum Status {
     Running,
     /// The bot put us in its queue; waiting for the DCC offer (see `note`).
     Queued,
+    /// The file is complete and being checked by the virus scanner.
+    Scanning,
     Done,
     Failed,
     Cancelled,
@@ -49,6 +51,8 @@ pub struct DownloadInfo {
     pub note: Option<String>,
     /// Why the finished file looks dangerous (executable type, double extension), if it does.
     pub risky: Option<String>,
+    /// Virus scan result when scanning is on: `clean` or `not scanned: <why>`.
+    pub scan: Option<String>,
     /// The finished file was removed by the cleanup job (older than `download.retention_secs`).
     pub expired: bool,
     /// Browser window (client id) that started the download; never sent to clients.
@@ -321,7 +325,12 @@ impl AppState {
             .lock()
             .unwrap()
             .values()
-            .filter(|d| matches!(d.status, Status::Running | Status::Queued))
+            .filter(|d| {
+                matches!(
+                    d.status,
+                    Status::Running | Status::Queued | Status::Scanning
+                )
+            })
             .count()
     }
 
@@ -407,6 +416,7 @@ impl AppState {
             error: None,
             note: None,
             risky: None,
+            scan: None,
             expired: false,
             owner,
         };
@@ -449,15 +459,53 @@ impl AppState {
             }
             let res = fetch.await;
             st.aborts.lock().unwrap().remove(&id);
+            // optional virus scan of the finished file (the download is "scanning" meanwhile)
+            let mut scan_note = None;
+            let mut rejected = None;
+            let scan_cfg = &st.cfg.download.scan;
+            if scan_cfg.enabled
+                && let Ok(Ok(path)) = &res
+            {
+                let mut proceed = false;
+                st.update(id, |d| {
+                    if matches!(d.status, Status::Running | Status::Queued) {
+                        d.status = Status::Scanning;
+                        d.note = None;
+                        proceed = true;
+                    }
+                });
+                if proceed {
+                    match crate::scan::process(
+                        scan_cfg,
+                        std::path::Path::new(&st.cfg.download_dir),
+                        path,
+                    )
+                    .await
+                    {
+                        crate::scan::Outcome::Keep(t) => scan_note = Some(t),
+                        crate::scan::Outcome::Rejected(why) => rejected = Some(why),
+                    }
+                }
+            }
             st.update(id, |d| {
-                if !matches!(d.status, Status::Running | Status::Queued) {
+                if !matches!(
+                    d.status,
+                    Status::Running | Status::Queued | Status::Scanning
+                ) {
                     return; // e.g. already cancelled
+                }
+                if let Some(why) = rejected {
+                    d.status = Status::Failed;
+                    d.error = Some(why);
+                    d.file = None;
+                    return;
                 }
                 match res {
                     Ok(Ok(path)) => {
                         d.risky = path
                             .file_name()
                             .and_then(|n| crate::risk::risk(&n.to_string_lossy()));
+                        d.scan = scan_note;
                         d.status = Status::Done;
                         d.file = Some(path.display().to_string());
                         if d.total > 0 {
@@ -882,6 +930,7 @@ mod tests {
             error: None,
             note: None,
             risky: None,
+            scan: None,
             expired: false,
             owner: "testclient1".into(),
         };
@@ -947,6 +996,7 @@ mod tests {
             error: None,
             note: None,
             risky: None,
+            scan: None,
             expired: false,
             owner: "testclient1".into(),
         };
@@ -1037,6 +1087,7 @@ mod tests {
             error: None,
             note: None,
             risky: None,
+            scan: None,
             expired: false,
             owner: "testclient1".into(),
         };
@@ -1206,6 +1257,7 @@ mod tests {
             error: None,
             note: None,
             risky: None,
+            scan: None,
             expired: false,
             owner: "testclient1".into(),
         };
@@ -1247,6 +1299,7 @@ mod tests {
             error: None,
             note: None,
             risky: None,
+            scan: None,
             expired: false,
             owner: "testclient1".into(),
         };
@@ -1301,6 +1354,7 @@ mod tests {
                 error: None,
                 note: None,
                 risky: None,
+                scan: None,
                 expired: false,
                 owner: "windowAAAA".into(),
             },

@@ -282,6 +282,7 @@
           {/if}
         </div>
         {#if d.risky}<span class="warn-badge" role="alert">⚠ {d.risky}</span>{/if}
+        {#if d.scan === 'clean'}<span class="scan-ok">✓ virus scan: clean</span>{:else if d.scan}<span class="warn-badge" role="alert">⚠ {d.scan}</span>{/if}
         {#if d.status === 'queued' && d.note}<span class="note">Bot: {d.note}</span>{/if}
         {#if d.error}<span class="err">{d.error}</span>{/if}
       </div>
@@ -317,6 +318,7 @@
   .filter input { min-width: 12rem; }
   tr.risky td { background: color-mix(in srgb, var(--err) 10%, transparent); }
   .warn-badge { display: inline-block; font-size: 0.75rem; font-weight: 600; color: var(--err); border: 1px solid var(--err); border-radius: 6px; padding: 0 0.4rem; margin-left: 0.4rem; white-space: nowrap; }
+  .scan-ok { color: var(--ok); font-size: 0.8rem; }
   .expired { color: var(--muted); font-size: 0.85rem; }
   .shown { color: var(--muted); font-size: 0.85rem; }
   .dl { margin: 0.5rem 0; padding: 0.6rem 0.9rem; background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: var(--radius); }

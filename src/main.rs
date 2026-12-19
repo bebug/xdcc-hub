@@ -13,6 +13,7 @@ mod irc;
 mod livesearch;
 mod mdns;
 mod risk;
+mod scan;
 mod search;
 mod static_files;
 mod status;

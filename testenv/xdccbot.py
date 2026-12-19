@@ -27,6 +27,7 @@ CATALOG = {
                ("Tears.of.Steel.2012.1080p.mkv", 18_000_000)],
     "bulk": [(f"Bulk.Item.{i:03d}.bin", 100_000) for i in range(1, 81)],  # 80 hits for UI tests
     "risky": [("Free.Movie.2020.1080p.mp4.exe", 100_000), ("Setup.Tool.msi", 100_000), ("Holiday.Photo.jpg", 100_000)],  # S8 tests
+    "eicar": [("Eicar.Test.File.txt", 68), ("Clean.Test.File.txt", 5000)],  # virus scan tests
     "slow": [("Slow.Test.File.bin", 4_000_000)],  # use with XDCC_RATE=200000 (~20 s): cancel tests
     "passive": [("Passive.Test.File.bin", 3_000_000)],
     "flaky": [("Flaky.Test.File.bin", 3_000_000)],  # with XDCC_DROP_AT: first transfer is cut, resume finishes it
@@ -63,6 +64,11 @@ def serve_dcc(irc, to, idx):
     srv.close()
 
 
+# The harmless EICAR antivirus test string, assembled at runtime so that this source file itself
+# does not look like malware to scanners.
+EICAR = ("X5O!P%@AP[4\\PZX54(P^)7CC)7}$" + "EICAR-STANDARD-ANTIVIRUS-TEST-FILE!" + "$H+H*").encode()
+
+
 def gen(seed, pos, n):
     """Bytes pos..pos+n of the (deterministic) file: byte i = seed[i % 32]."""
     k = pos % 32
@@ -71,6 +77,8 @@ def gen(seed, pos, n):
 
 def push_data(c, name, size, start=0):
     seed = hashlib.sha256(name.encode()).digest()
+    if name.startswith("Eicar"):
+        c.sendall(EICAR[start:size]); time.sleep(0.2); c.close(); return
     sent = start
     while sent < size:
         n = min(65536, size - sent)

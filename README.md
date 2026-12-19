@@ -90,6 +90,15 @@ Without `web_auth` and with a non-local `bind` the app logs a warning at start.
 - `download.risky_files` (`"warn"` default | `"block"`): file names with executable types (exe, msi, bat, apk,
   sh ... or a double extension like `film.mp4.exe`) are marked red and need a confirmation in the UI;
   `block` refuses them when the bot offers them. See [`SECURITY.md`](SECURITY.md) for the threat model.
+- `download.scan` (optional, **off by default**): virus scan of finished downloads with a running ClamAV
+  daemon. `{"enabled": true, "clamd": "/var/run/clamav/clamd.ctl"}` (unix socket path, or `host:port`),
+  `max_size_mb` (25, matches clamd's default `StreamMaxLength`; raise both for bigger files),
+  `timeout_secs` (300), `on_infected` (`delete` default | `quarantine` into `<download_dir>/.quarantine/`),
+  `on_error` (`allow` default: keep the file and show "not scanned: reason" | `block`: delete it and fail).
+  The file is streamed to clamd (INSTREAM), so clamd needs no access to the download directory. While
+  scanning, the download shows "scanning"; clean files get "✓ virus scan: clean". Install with
+  `sudo apt install clamav clamav-daemon` and make sure the service runs (`systemctl status clamav-daemon`).
+  A signature scanner only finds known malware.
 - `download`: `retention_secs` (default 3600: a background job deletes files in `download_dir` that are
   older than this; 0 = keep forever. Treat `download_dir` as an app-owned cache: it only removes regular,
   non-hidden files directly in it, never sub-directories or symlinks; the UI shows "File removed (expired)"),
