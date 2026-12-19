@@ -121,6 +121,7 @@ pub struct Server {
     #[serde(default)]
     pub tls: bool,
     /// Verify the server certificate (default true). `false` accepts ANY certificate.
+    /// Set to `false` for servers with invalid/expired/self-signed certificates.
     #[serde(default = "default_verify")]
     pub tls_verify: bool,
     /// Extra trusted CA or server certificate (PEM file) for private networks.
@@ -294,6 +295,9 @@ impl Config {
 
 impl Server {
     pub fn to_spec(&self) -> ServerSpec {
+        if self.tls && !self.tls_verify {
+            tracing::warn!(server = %self.id, "TLS certificate verification is OFF for this server");
+        }
         let mut nicks = vec![self.nick.clone()];
         nicks.extend(self.alt_nicks.iter().cloned());
         ServerSpec {
@@ -364,6 +368,24 @@ mod tests {
         assert!(Config::parse(&mini(r#""passive_ports":"0-10""#)).is_err());
         let c = Config::parse(&mini("")).unwrap();
         assert!(c.download.passive().unwrap().ip.is_none());
+    }
+
+    #[test]
+    fn tls_verify_can_be_disabled_per_server() {
+        let json = |extra: &str| {
+            format!(
+                r##"{{"download_dir":"d","servers":[{{"id":"a","host":"h","port":6697,"tls":true{extra},"nick":"n",
+                "channels":[{{"name":"#a","search":{{"reply":"channel"}},
+                "result_pattern":"(?P<pack>\\d+) (?P<size>\\S+) (?P<name>.+)"}}]}}]}}"##
+            )
+        };
+        let strict = Config::parse(&json("")).unwrap().servers[0].to_spec();
+        assert!(strict.tls.unwrap().verify, "verification is on by default");
+        let lax = Config::parse(&json(r#","tls_verify":false"#))
+            .unwrap()
+            .servers[0]
+            .to_spec();
+        assert!(!lax.tls.unwrap().verify);
     }
 
     #[test]

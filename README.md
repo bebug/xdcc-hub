@@ -43,7 +43,8 @@ TLS to the IRC server: set `"tls": true` (usually port 6697). Certificates are v
 public CA list (webpki roots) and the host name. For a private network add `"tls_ca_file": "ca.pem"`
 (a PEM CA or server certificate; a self-signed *server* certificate must not carry `CA:TRUE`, e.g.
 `openssl req -x509 ... -addext basicConstraints=critical,CA:FALSE`). `"tls_verify": false` accepts any
-certificate and is meant for throw-away tests only.
+certificate (invalid, expired, self-signed, wrong host name) for that one server and logs a warning;
+use it only for servers you cannot fix. The connection is still encrypted, but not authenticated.
 
 ## How it works
 
