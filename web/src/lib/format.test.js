@@ -28,3 +28,33 @@ describe('Store', () => {
     expect(s[1].status).toBe('done');
   });
 });
+
+import { parseSize, fileExt, typeIcon, chipCounts, filterSort } from './format.js';
+
+describe('Treffer-Helfer', () => {
+  const hits = [
+    { server: 'a', channel: '#x', name: 'B.mkv', size: '1.0GB' },
+    { server: 'a', channel: '#y', name: 'A.mp3', size: '4.0MB' },
+    { server: 'a', channel: '#x', name: 'C.zip', size: '??' }
+  ];
+  it('parseSize', () => {
+    expect(parseSize('4.0MB')).toBe(4 * 1024 ** 2);
+    expect(parseSize('1.5G')).toBe(1.5 * 1024 ** 3);
+    expect(parseSize('700 KB')).toBe(700 * 1024);
+    expect(Number.isNaN(parseSize('??'))).toBe(true);
+  });
+  it('fileExt/typeIcon', () => {
+    expect(fileExt('x.MKV')).toBe('mkv');
+    expect(fileExt('noext')).toBe('');
+    expect(typeIcon('a.flac')).toBe('🎵');
+    expect(typeIcon('a.txt')).toBe('📄');
+  });
+  it('chipCounts', () => {
+    expect(chipCounts(hits)).toEqual([{ key: 'a/#x', count: 2 }, { key: 'a/#y', count: 1 }]);
+  });
+  it('filterSort', () => {
+    expect(filterSort(hits, new Set(['a/#x']), 'name').map((h) => h.name)).toEqual(['B.mkv', 'C.zip']);
+    expect(filterSort(hits, new Set(), 'size').map((h) => h.name)).toEqual(['B.mkv', 'A.mp3', 'C.zip']);
+    expect(filterSort(hits, null, 'name').map((h) => h.name)).toEqual(['A.mp3', 'B.mkv', 'C.zip']);
+  });
+});

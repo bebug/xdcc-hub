@@ -31,3 +31,46 @@ export function applyEvent(store, d) {
   return { ...store, [d.id]: d };
 }
 export const newestFirst = (store) => Object.values(store).sort((a, b) => b.id - a.id);
+
+/** "24.0MB" / "1.5G" / "700 KB" -> Bytes (Faktor 1024); NaN wenn nicht parsbar. */
+export function parseSize(s) {
+  const m = /^\s*([\d.]+)\s*([KMGT]?)i?B?\s*$/i.exec(String(s ?? ''));
+  if (!m) return NaN;
+  const mult = { '': 1, K: 1024, M: 1024 ** 2, G: 1024 ** 3, T: 1024 ** 4 }[m[2].toUpperCase()];
+  return parseFloat(m[1]) * mult;
+}
+
+/** Dateiendung in Kleinbuchstaben ('' wenn keine). */
+export function fileExt(name) {
+  const m = /\.([A-Za-z0-9]{1,5})$/.exec(name ?? '');
+  return m ? m[1].toLowerCase() : '';
+}
+
+/** Typ-Icon (Emoji) anhand der Endung. */
+export function typeIcon(name) {
+  const e = fileExt(name);
+  if (['mkv', 'mp4', 'avi', 'mov', 'wmv'].includes(e)) return '🎬';
+  if (['mp3', 'flac', 'ogg', 'wav', 'm4a'].includes(e)) return '🎵';
+  if (['zip', 'rar', '7z', 'tar', 'gz', 'iso'].includes(e)) return '📦';
+  return '📄';
+}
+
+/** Chip-Schlüssel eines Treffers: "server/channel". */
+export const chipKey = (h) => `${h.server}/${h.channel}`;
+
+/** Trefferzahl pro Chip, stabil nach Schlüssel sortiert. */
+export function chipCounts(results) {
+  const m = new Map();
+  for (const h of results) m.set(chipKey(h), (m.get(chipKey(h)) ?? 0) + 1);
+  return [...m].map(([key, count]) => ({ key, count })).sort((a, b) => a.key.localeCompare(b.key));
+}
+
+/** Filtert nach aktiven Chips (leeres Set = alle) und sortiert nach 'name' | 'size' (gross zuerst). */
+export function filterSort(results, active, sort) {
+  const list = active && active.size ? results.filter((h) => active.has(chipKey(h))) : [...results];
+  if (sort === 'size') {
+    const sz = (h) => { const n = parseSize(h.size); return Number.isNaN(n) ? -1 : n; };
+    return list.sort((a, b) => sz(b) - sz(a));
+  }
+  return list.sort((a, b) => a.name.localeCompare(b.name));
+}
