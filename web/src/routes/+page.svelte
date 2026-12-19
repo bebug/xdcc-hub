@@ -252,13 +252,14 @@
           {/if}
           <span class="grow"></span>
           {#if d.status === 'done'}<a href={withClient(`/api/downloads/${d.id}/file`, cid)} download>Datei {d.id} laden</a>{/if}
-          {#if d.status === 'running'}
+          {#if d.status === 'running' || d.status === 'queued'}
             <button type="button" onclick={() => cancel(d)} aria-label={`Abbrechen ${d.id}`} title="Abbrechen">✕</button>
           {/if}
           {#if d.status === 'failed' || d.status === 'cancelled'}
             <button type="button" onclick={() => retry(d)} aria-label={`Wiederholen ${d.id}`} title="Wiederholen">↻</button>
           {/if}
         </div>
+        {#if d.status === 'queued' && d.note}<span class="note">Bot: {d.note}</span>{/if}
         {#if d.error}<span class="err">{d.error}</span>{/if}
       </div>
     {/each}
@@ -337,4 +338,5 @@
   @media (prefers-reduced-motion: reduce) { .dot.warn { animation: none; } }
   .progress { margin: 0.25rem 0 0.5rem; color: var(--muted); font-size: 0.85rem; }
   .notices { margin: 0 0 0.75rem; padding-left: 1.1rem; color: var(--warn); font-size: 0.8rem; }
+  .note { color: var(--warn); font-size: 0.8rem; }
 </style>
