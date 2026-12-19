@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte';
+  import { clientId, withClient } from '../lib/client.js';
   import { fly } from 'svelte/transition';
   import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, chipKey, chipCounts, filterSort, sample, etaSeconds, formatEta, formatBytes, statusClass, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel } from '../lib/format.js';
 
@@ -20,6 +21,8 @@
   let results = $state([]);
   let searching = $state(false);
   let error = $state('');
+  let cid = $state('');
+  const hdr = () => ({ 'x-client-id': cid });
   let downloads = $state({});
   let servers = $state({});
   const conn = $derived(overallLevel(servers));
@@ -67,7 +70,7 @@
   async function download(hit) {
     const r = await fetch('/api/downloads', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...hdr() },
       body: JSON.stringify({ server: hit.server, bot: hit.bot, pack: hit.pack })
     });
     if (!r.ok) error = await r.text();
@@ -77,7 +80,7 @@
   const retry = (d) => download({ server: d.server, bot: d.bot, pack: d.pack });
 
   async function cancel(d) {
-    const r = await fetch(`/api/downloads/${d.id}/cancel`, { method: 'POST' });
+    const r = await fetch(`/api/downloads/${d.id}/cancel`, { method: 'POST', headers: hdr() });
     if (!r.ok && r.status !== 409) error = await r.text();
   }
 
@@ -106,7 +109,8 @@
       const saved = localStorage.getItem('theme');
       if (saved) document.documentElement.dataset.theme = saved;
     } catch {}
-    const es = new EventSource('/api/events');
+    cid = clientId();
+    const es = new EventSource(withClient('/api/events', cid));
     es.addEventListener('download', (ev) => {
       const d = parseDownloadEvent(ev.data);
       if (d) { downloads = applyEvent(downloads, d); track(d); }
@@ -219,7 +223,7 @@
             <span>ETA {formatEta(etaSeconds(d, speeds[d.id]))}</span>
           {/if}
           <span class="grow"></span>
-          {#if d.status === 'done'}<a href={`/api/downloads/${d.id}/file`} download>Datei {d.id} laden</a>{/if}
+          {#if d.status === 'done'}<a href={withClient(`/api/downloads/${d.id}/file`, cid)} download>Datei {d.id} laden</a>{/if}
           {#if d.status === 'running'}
             <button type="button" onclick={() => cancel(d)} aria-label={`Abbrechen ${d.id}`} title="Abbrechen">✕</button>
           {/if}
