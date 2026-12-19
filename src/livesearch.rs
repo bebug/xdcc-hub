@@ -32,17 +32,67 @@ pub(crate) fn reply_applies(
     }
 }
 
-/// Search a single server: send the query to each *joined* channel, collect replies.
-///
-/// `reply_window` is how long to keep collecting after the queries went out. Note: replies of
-/// other searches running at the same time on this server are collected too (deduped by bot+pack).
+/// How long a search on one server may take.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// Wait this long for the first reply.
+    pub first_wait: Duration,
+    /// Stop this long after the last new result.
+    pub idle: Duration,
+    /// Never longer than this in total.
+    pub max: Duration,
+}
+
+impl Timing {
+    /// Fixed window (the old behaviour): collect for exactly `d`.
+    pub fn fixed(d: Duration) -> Self {
+        Self {
+            first_wait: d,
+            idle: d,
+            max: d,
+        }
+    }
+}
+
+impl From<&crate::config::SearchSettings> for Timing {
+    fn from(s: &crate::config::SearchSettings) -> Self {
+        Self {
+            first_wait: Duration::from_millis(s.first_wait_ms),
+            idle: Duration::from_millis(s.idle_ms),
+            max: Duration::from_millis(s.max_ms),
+        }
+    }
+}
+
+/// Search a single server and collect everything (fixed window). See [`search_server_stream`].
 pub async fn search_server(
     h: &ServerHandle,
     server: &Server,
     query: &str,
     reply_window: Duration,
 ) -> Result<Vec<SearchResult>> {
-    // One search at a time per server (replies have no request id); queued searches wait here.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    search_server_stream(h, server, query, Timing::fixed(reply_window), &tx).await?;
+    drop(tx);
+    let mut all = Vec::new();
+    while let Some(r) = rx.recv().await {
+        all.push(r);
+    }
+    Ok(dedupe(all))
+}
+
+/// Search a single server: send the query to each *joined* channel and push every new result
+/// into `out` as soon as it arrives (deduped by bot+pack). Returns when the [`Timing`] says so.
+///
+/// Only one search runs per server at a time (bot replies carry no request id); others queue on
+/// the server's search lock.
+pub async fn search_server_stream(
+    h: &ServerHandle,
+    server: &Server,
+    query: &str,
+    timing: Timing,
+    out: &tokio::sync::mpsc::UnboundedSender<SearchResult>,
+) -> Result<()> {
     let _search_guard = h.lock_search().await;
     let status = h.wait_settled(SETTLE_WAIT).await;
     if status.state != ConnState::Connected {
@@ -76,13 +126,15 @@ pub async fn search_server(
         h.send(Message::new("PRIVMSG", &[&ch.name, &cmd])).await?;
     }
 
-    let deadline = Instant::now() + reply_window;
-    let mut results = Vec::new();
+    let start = Instant::now();
+    let hard_stop = start + timing.max;
+    let mut deadline = (start + timing.first_wait).min(hard_stop);
+    let mut seen = std::collections::HashSet::new();
     loop {
         let m = match timeout_at(deadline, rx.recv()).await {
             Ok(Ok(m)) => m,
             Ok(Err(RecvError::Lagged(_))) => continue,
-            _ => break, // timeout or connection task gone: return what we have
+            _ => break, // timeout or connection task gone
         };
         if m.command != "PRIVMSG" && m.command != "NOTICE" {
             continue;
@@ -99,12 +151,54 @@ pub async fn search_server(
             if let Some(r) = p.parse(&server.id, &ch.name, bot, text)
                 && (!ch.search.match_query || matches_query(&r.name, query))
             {
-                results.push(r);
+                if seen.insert((r.bot.clone(), r.pack)) {
+                    if out.send(r).is_err() {
+                        return Ok(()); // nobody listens anymore
+                    }
+                    deadline = (Instant::now() + timing.idle).min(hard_stop);
+                }
                 break; // a private reply cannot be attributed to more than one channel
             }
         }
     }
-    Ok(dedupe(results))
+    Ok(())
+}
+
+/// A server that could not be searched (not connected, no channel joined, ...).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ServerFailure {
+    pub server: String,
+    pub error: String,
+}
+
+/// Search all servers in parallel, streaming results into `out` and failures into `fail`.
+/// Returns when every server is done.
+pub async fn search_all_stream(
+    hub: &Hub,
+    servers: &[Server],
+    query: &str,
+    timing: Timing,
+    out: &tokio::sync::mpsc::UnboundedSender<SearchResult>,
+    fail: &tokio::sync::mpsc::UnboundedSender<ServerFailure>,
+) {
+    let mut set = JoinSet::new();
+    for s in servers {
+        let Some(h) = hub.get(&s.id).cloned() else {
+            continue;
+        };
+        let (s, q) = (s.clone(), query.to_string());
+        let (out, fail) = (out.clone(), fail.clone());
+        set.spawn(async move {
+            if let Err(e) = search_server_stream(&h, &s, &q, timing, &out).await {
+                tracing::warn!(server = %s.id, "search failed: {e:#}");
+                let _ = fail.send(ServerFailure {
+                    server: s.id.clone(),
+                    error: format!("{e:#}"),
+                });
+            }
+        });
+    }
+    while set.join_next().await.is_some() {}
 }
 
 /// Search all servers in parallel. Servers that fail are logged and skipped.
@@ -362,6 +456,111 @@ mod tests {
             t0.elapsed()
         );
         assert_eq!(order.lock().unwrap().len(), 2);
+    }
+
+    /// Fake server that answers "@find x" with replies at the given delays (ms) after the query.
+    async fn slow_bot(delays: Vec<u64>) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, w) = s.into_split();
+            let w = std::sync::Arc::new(tokio::sync::Mutex::new(w));
+            let mut r = BufReader::new(r).lines();
+            while let Some(line) = r.next_line().await.unwrap() {
+                if line.starts_with("NICK") {
+                    w.lock()
+                        .await
+                        .write_all(b":s 001 me :hi\r\n")
+                        .await
+                        .unwrap();
+                } else if line == "JOIN #a" {
+                    w.lock()
+                        .await
+                        .write_all(b":me!u@h JOIN #a\r\n")
+                        .await
+                        .unwrap();
+                } else if line == "PRIVMSG #a :@find x" {
+                    for (i, d) in delays.iter().copied().enumerate() {
+                        let w = w.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(d)).await;
+                            let l = format!(
+                                ":Bot!b@h PRIVMSG #a :xdcc send #{} [1MB] file{}.x.mkv\r\n",
+                                i + 1,
+                                i + 1
+                            );
+                            let _ = w.lock().await.write_all(l.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+        port
+    }
+
+    async fn run_stream(port: u16, t: Timing) -> (Vec<SearchResult>, Duration) {
+        let c = cfg(port, "me");
+        let hub = Hub::start(&c.servers, &no_accounts());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let t0 = std::time::Instant::now();
+        search_server_stream(hub.get("fake").unwrap(), &c.servers[0], "x", t, &tx)
+            .await
+            .unwrap();
+        let took = t0.elapsed();
+        drop(tx);
+        let mut v = vec![];
+        while let Some(r) = rx.recv().await {
+            v.push(r);
+        }
+        (v, took)
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A slow bot (first reply after 400 ms) is still found; the search ends shortly after the
+    /// last result that arrived within the idle time, not at the long first_wait.
+    #[tokio::test]
+    async fn streaming_waits_for_slow_first_reply_then_stops_when_idle() {
+        let port = slow_bot(vec![400, 550, 1500]).await;
+        let t = Timing {
+            first_wait: ms(2000),
+            idle: ms(300),
+            max: ms(5000),
+        };
+        let (r, took) = run_stream(port, t).await;
+        assert_eq!(r.len(), 2, "{r:?}"); // reply at 1500 ms comes after the idle stop (550+300)
+        assert!(took >= ms(800) && took < ms(1300), "{took:?}");
+    }
+
+    /// No reply at all: ends after first_wait.
+    #[tokio::test]
+    async fn streaming_without_replies_ends_after_first_wait() {
+        let port = slow_bot(vec![]).await;
+        let t = Timing {
+            first_wait: ms(400),
+            idle: ms(300),
+            max: ms(5000),
+        };
+        let (r, took) = run_stream(port, t).await;
+        assert!(r.is_empty());
+        assert!(took >= ms(400) && took < ms(900), "{took:?}");
+    }
+
+    /// A bot that keeps talking cannot hold the search longer than `max`.
+    #[tokio::test]
+    async fn streaming_is_capped_by_max() {
+        let port = slow_bot((1..=30).map(|i| i * 100).collect()).await;
+        let t = Timing {
+            first_wait: ms(1000),
+            idle: ms(500),
+            max: ms(700),
+        };
+        let (r, took) = run_stream(port, t).await;
+        assert!(!r.is_empty());
+        assert!(took >= ms(650) && took < ms(1100), "{took:?}");
     }
 
     /// A channel the server refuses (474) is skipped, and if nothing is joined we get an error.

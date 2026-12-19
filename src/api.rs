@@ -515,6 +515,7 @@ mod tests {
         AppState::new(Config {
             download_dir: "d".into(),
             servers: vec![],
+            search: Default::default(),
         })
     }
 

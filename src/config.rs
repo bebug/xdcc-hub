@@ -11,6 +11,33 @@ use std::time::Duration;
 pub struct Config {
     pub download_dir: String,
     pub servers: Vec<Server>,
+    #[serde(default)]
+    pub search: SearchSettings,
+}
+
+/// Timing and queue limits of live searches (all optional in the JSON file).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SearchSettings {
+    /// How long to wait for the FIRST reply of a server (bots can be slow).
+    pub first_wait_ms: u64,
+    /// A search on a server ends this long after its last new result.
+    pub idle_ms: u64,
+    /// Hard upper bound for one search on one server.
+    pub max_ms: u64,
+    /// Searches running or waiting at the same time; the next one is refused immediately.
+    pub max_queued: usize,
+}
+
+impl Default for SearchSettings {
+    fn default() -> Self {
+        Self {
+            first_wait_ms: 15_000,
+            idle_ms: 5_000,
+            max_ms: 45_000,
+            max_queued: 10,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,6 +132,13 @@ impl Config {
         let bad = |m: String| Err(ConfigError::Invalid(m));
         if self.servers.is_empty() {
             return bad("no servers configured".into());
+        }
+        let t = &self.search;
+        if t.first_wait_ms == 0 || t.idle_ms == 0 || t.max_ms == 0 || t.max_queued == 0 {
+            return bad("search: first_wait_ms, idle_ms, max_ms and max_queued must be > 0".into());
+        }
+        if t.max_ms < t.first_wait_ms.min(t.idle_ms) {
+            return bad("search: max_ms must not be smaller than first_wait_ms/idle_ms".into());
         }
         let mut ids = HashSet::new();
         for s in &self.servers {
