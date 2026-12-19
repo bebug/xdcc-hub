@@ -11,7 +11,7 @@ cd "$(dirname "$0")" || exit 1
 HERE=$PWD
 
 stop_all() {
-  for p in $(ps -eo pid,args | awk -v h="$HERE" 'index($0, h"/.ergo/main") && /ergo run/ {print $1} index($0, "xdccbot.py") && /(Movie|Music|Queue|Passive|Bulk)Bot/ {print $1}'); do
+  for p in $(ps -eo pid,args | awk -v h="$HERE" 'index($0, h"/.ergo/main") && /ergo run/ {print $1} index($0, "xdccbot.py") && /(Movie|Music|Queue|Passive|Bulk|Slow)Bot/ {print $1}'); do
     kill "$p" 2>/dev/null
   done
   sleep 1
@@ -38,5 +38,6 @@ start music   python3 xdccbot.py MusicBot '#music'
 start queue   XDCC_QUEUE_DELAY=3 python3 xdccbot.py QueueBot '#queue'
 start passive XDCC_PASSIVE=1 python3 xdccbot.py PassiveBot '#passive'
 start bulk    python3 xdccbot.py BulkBot '#bulk'
+start slow    XDCC_RATE=200000 python3 xdccbot.py SlowBot '#slow'
 sleep 2
 echo "testbed up: $(ps -eo args | grep -c '[x]dccbot.py') bots"

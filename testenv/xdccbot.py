@@ -21,6 +21,7 @@ CATALOG = {
     "movies": [("Big.Buck.Bunny.2008.1080p.mkv", 24_000_000), ("Sintel.2010.720p.mkv", 12_000_000),
                ("Tears.of.Steel.2012.1080p.mkv", 18_000_000)],
     "bulk": [(f"Bulk.Item.{i:03d}.bin", 100_000) for i in range(1, 81)],  # 80 hits for UI tests
+    "slow": [("Slow.Test.File.bin", 4_000_000)],  # use with XDCC_RATE=200000 (~20 s): cancel tests
     "passive": [("Passive.Test.File.bin", 3_000_000)],
     "queue": [("Queued.Test.File.bin", 2_000_000)],
     "music": [("Test.Artist-Demo.Album.2020.flac", 8_000_000), ("Big.Band-Live.Sessions.mp3", 4_000_000)],

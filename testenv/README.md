@@ -30,6 +30,7 @@ python3 testenv/smoke.py    # sanity check: search + DCC download of 4,000,000 b
 | QueueBot | `#queue` | answers "queued, position N" first (`XDCC_QUEUE_DELAY=3`) |
 | PassiveBot | `#passive` | offers passive/reverse DCC (`XDCC_PASSIVE=1`) |
 | BulkBot | `#bulk` | 80 hits for "bulk" (UI scroll/filter tests) |
+| SlowBot | `#slow` | 4 MB at 200 kB/s (~20 s), for cancel tests |
 
 Bot environment variables: `XDCC_RATE` (bytes/s throttle, e.g. for cancel tests), `XDCC_REPLY=notice|private`
 (reply mode), `XDCC_QUEUE_DELAY`, `XDCC_PASSIVE=1`, `XDCC_DCC_IP` (address offered in DCC SEND, set by `lan`).
