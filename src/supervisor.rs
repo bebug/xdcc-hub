@@ -65,15 +65,15 @@ impl ServerHandle {
             .map_err(|_| anyhow::anyhow!("connection task of '{}' has stopped", self.id))
     }
 
-    /// Wait until connected and no channel is `Pending` (or `timeout`); returns the status then.
-    pub async fn wait_settled(&self, timeout: Duration) -> ServerStatus {
+    /// Wait until `pred(status)` holds or `timeout` passes; returns the status at that point.
+    pub async fn wait_status(
+        &self,
+        timeout: Duration,
+        pred: impl Fn(&ServerStatus) -> bool,
+    ) -> ServerStatus {
         let mut rx = self.status.clone();
-        let settled = |s: &ServerStatus| {
-            s.state == ConnState::Connected
-                && s.channels.iter().all(|c| c.state != ChanState::Pending)
-        };
         let _ = tokio::time::timeout(timeout, async {
-            while !settled(&rx.borrow_and_update()) {
+            while !pred(&rx.borrow_and_update()) {
                 if rx.changed().await.is_err() {
                     break;
                 }
@@ -81,6 +81,17 @@ impl ServerHandle {
         })
         .await;
         rx.borrow().clone()
+    }
+
+    /// Wait until the connection has settled: connected with no channel `Pending`, or
+    /// disconnected (then there is nothing to wait for; callers report the error). `timeout` caps it.
+    pub async fn wait_settled(&self, timeout: Duration) -> ServerStatus {
+        self.wait_status(timeout, |s| {
+            s.state == ConnState::Disconnected
+                || (s.state == ConnState::Connected
+                    && s.channels.iter().all(|c| c.state != ChanState::Pending))
+        })
+        .await
     }
 }
 
@@ -286,6 +297,17 @@ pub(crate) mod tests {
         assert!(e.to_string().contains("not connected"));
     }
 
+    #[tokio::test]
+    async fn wait_settled_returns_fast_when_server_is_down() {
+        let h = spawn(server_json(1, "n", &["#a"]), no_accounts());
+        let t = std::time::Instant::now();
+        let st = h.wait_settled(Duration::from_secs(10)).await;
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        assert_eq!(st.state, ConnState::Disconnected);
+        assert!(st.error.is_some());
+        assert!(st.channels.iter().all(|c| c.state == ChanState::Failed));
+    }
+
     fn spawn_ergo() -> std::process::Child {
         let dir = format!("{}/rust-lab/testenv/ergo2", std::env::var("HOME").unwrap());
         std::process::Command::new("./ergo")
@@ -318,7 +340,11 @@ pub(crate) mod tests {
         .await
         .expect("never saw Disconnected");
         let mut ergo2 = spawn_ergo();
-        let s = h.wait_settled(Duration::from_secs(20)).await;
+        let s = h
+            .wait_status(Duration::from_secs(20), |s| {
+                s.state == ConnState::Connected && s.channels[0].state == ChanState::Joined
+            })
+            .await;
         ergo2.kill().unwrap();
         ergo2.wait().unwrap();
         assert_eq!(
