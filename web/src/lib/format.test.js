@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel, pct, formatBytes, parseDownloadEvent, applyEvent, newestFirst } from './format.js';
+import { parseSearchEvent, applySearchEvent, pickSearch, failureText, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel, pct, formatBytes, parseDownloadEvent, applyEvent, newestFirst } from './format.js';
 
 describe('pct', () => {
   it('berechnet Prozent', () => expect(pct({ received: 1, total: 4 })).toBe(25));
@@ -131,5 +131,49 @@ describe('Verbindungsstatus', () => {
     expect(overallLevel({ a: ok })).toBe('ok');
     expect(overallLevel({ a: ok, b: srv('disconnected', []) })).toBe('err');
     expect(overallLevel({ a: ok, b: srv('connecting', []) })).toBe('warn');
+  });
+});
+
+describe('Live-Suche', () => {
+  const hit = (n, bot = 'Bot') => ({ server: 'local', channel: '#a', bot, pack: n, size: '1MB', name: `f${n}.mkv` });
+  const ev = (id, state, added = [], errors = []) => ({ id, query: 'q', state, added, errors });
+
+  it('parseSearchEvent', () => {
+    expect(parseSearchEvent('{"id":1,"added":[]}')).toEqual({ id: 1, added: [] });
+    expect(parseSearchEvent('{"id":"1","added":[]}')).toBeNull();
+    expect(parseSearchEvent('{"id":1}')).toBeNull();
+    expect(parseSearchEvent('x')).toBeNull();
+  });
+
+  it('Treffer kommen nach und nach, ohne Duplikate', () => {
+    let s = applySearchEvent({}, ev(1, 'running'));
+    expect(s[1].results).toEqual([]);
+    s = applySearchEvent(s, ev(1, 'running', [hit(1)]));
+    s = applySearchEvent(s, ev(1, 'running', [hit(2), hit(1)]));
+    expect(s[1].results.map((r) => r.pack)).toEqual([1, 2]);
+    expect(s[1].state).toBe('running');
+    s = applySearchEvent(s, ev(1, 'done'));
+    expect(s[1].state).toBe('done');
+    expect(s[1].results).toHaveLength(2);
+  });
+
+  it('gleiche Pack-Nummer von anderem Bot ist ein eigener Treffer', () => {
+    const s = applySearchEvent(applySearchEvent({}, ev(1, 'running', [hit(1, 'A')])), ev(1, 'running', [hit(1, 'B')]));
+    expect(s[1].results).toHaveLength(2);
+  });
+
+  it('Snapshot-Event (alle Treffer auf einmal) und Fehler werden übernommen', () => {
+    const s = applySearchEvent({}, ev(3, 'done', [hit(1), hit(2)], [{ server: 'offline', error: 'not connected' }]));
+    expect(s[3].results).toHaveLength(2);
+    expect(failureText(s[3].errors[0])).toBe('offline: not connected');
+  });
+
+  it('mehrere Suchen getrennt, pickSearch nimmt gewählte oder neueste', () => {
+    let s = applySearchEvent({}, ev(1, 'done', [hit(1)]));
+    s = applySearchEvent(s, ev(2, 'running'));
+    expect(pickSearch(s, 1).id).toBe(1);
+    expect(pickSearch(s, null).id).toBe(2);
+    expect(pickSearch(s, 99).id).toBe(2);
+    expect(pickSearch({}, null)).toBeNull();
   });
 });

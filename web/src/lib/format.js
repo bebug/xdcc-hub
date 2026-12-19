@@ -158,3 +158,46 @@ export function overallLevel(store) {
   const lv = all.map(serverLevel);
   return lv.includes('err') ? 'err' : lv.includes('warn') ? 'warn' : 'ok';
 }
+
+/** Parst die Daten eines SSE-`search`-Events; null bei kaputtem JSON / fehlender id. */
+export function parseSearchEvent(data) {
+  try {
+    const e = JSON.parse(data);
+    return e && typeof e.id === 'number' && Array.isArray(e.added) ? e : null;
+  } catch {
+    return null;
+  }
+}
+
+const hitKey = (r) => `${r.server}\u0000${r.bot}\u0000${r.pack}`;
+
+/**
+ * Such-Store: id -> { id, query, state, results, errors }. Ein Event hängt `added` an
+ * (ohne Duplikate gleicher Server/Bot/Pack) und übernimmt Status und Fehler. Immutabel.
+ */
+export function applySearchEvent(store, ev) {
+  const cur = store[ev.id] ?? { id: ev.id, query: ev.query, state: 'running', results: [], errors: [] };
+  const seen = new Set(cur.results.map(hitKey));
+  const fresh = ev.added.filter((r) => {
+    const k = hitKey(r);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  return {
+    ...store,
+    [ev.id]: { ...cur, query: ev.query, state: ev.state, errors: ev.errors ?? [], results: [...cur.results, ...fresh] }
+  };
+}
+
+/** Die anzuzeigende Suche: die gewählte id, sonst die neueste bekannte. */
+export function pickSearch(store, currentId) {
+  if (currentId != null && store[currentId]) return store[currentId];
+  const ids = Object.keys(store).map(Number);
+  return ids.length ? store[Math.max(...ids)] : null;
+}
+
+/** Text für ein fehlgeschlagenes Server-Ergebnis der Suche. */
+export function failureText(f) {
+  return `${f.server}: ${f.error}`;
+}

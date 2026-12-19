@@ -2,10 +2,8 @@
   import { onMount } from 'svelte';
   import { clientId, withClient } from '../lib/client.js';
   import { fly } from 'svelte/transition';
-  import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, chipKey, chipCounts, filterSort, sample, etaSeconds, formatEta, formatBytes, statusClass, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel } from '../lib/format.js';
+  import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, chipKey, chipCounts, filterSort, sample, etaSeconds, formatEta, formatBytes, statusClass, parseSearchEvent, applySearchEvent, pickSearch, failureText, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel } from '../lib/format.js';
 
-  let searched = $state(false);
-  let lastQuery = $state('');
   let active = $state(new Set());
   let sort = $state('name');
   const chips = $derived(chipCounts(results));
@@ -18,8 +16,14 @@
   }
 
   let q = $state('');
-  let results = $state([]);
-  let searching = $state(false);
+  let searchMap = $state({});
+  let currentId = $state(null);
+  let starting = $state(false);
+  const current = $derived(pickSearch(searchMap, currentId));
+  const results = $derived(current?.results ?? []);
+  const searched = $derived(current != null);
+  const lastQuery = $derived(current?.query ?? '');
+  const searching = $derived(starting || current?.state === 'running');
   let error = $state('');
   let cid = $state('');
   const hdr = () => ({ 'x-client-id': cid });
@@ -29,20 +33,29 @@
 
   async function search(e) {
     e.preventDefault();
-    if (!q.trim()) return;
-    searching = true;
+    if (!q.trim() || searching) return;
+    starting = true;
     error = '';
     try {
-      const r = await fetch('/api/search?q=' + encodeURIComponent(q));
+      const r = await fetch('/api/searches', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...hdr() },
+        body: JSON.stringify({ q: q.trim() })
+      });
+      if (r.status === 429) {
+        error = 'Die Suchwarteschlange ist voll – bitte gleich nochmal versuchen.';
+        return;
+      }
       if (!r.ok) throw new Error(await r.text());
-      results = (await r.json()).results;
-      lastQuery = q.trim();
-      searched = true;
+      const info = await r.json();
+      // The first events may already be here; make sure the new search exists in the store.
+      searchMap = applySearchEvent(searchMap, { id: info.id, query: info.query, state: info.state, added: [], errors: [] });
+      currentId = info.id;
       active = new Set();
     } catch (err) {
       error = String(err);
     } finally {
-      searching = false;
+      starting = false;
     }
   }
 
@@ -115,6 +128,10 @@
       const d = parseDownloadEvent(ev.data);
       if (d) { downloads = applyEvent(downloads, d); track(d); }
     });
+    es.addEventListener('search', (ev) => {
+      const e = parseSearchEvent(ev.data);
+      if (e) searchMap = applySearchEvent(searchMap, e);
+    });
     es.addEventListener('status', (ev) => {
       const st = parseStatusEvent(ev.data);
       if (st) servers = applyStatus(servers, st);
@@ -162,7 +179,18 @@
 <main>
   {#if error}<p class="err" role="alert">{error}</p>{/if}
 
-  {#if searching}
+  {#if current}
+    <p class="progress" role="status" aria-live="polite">
+      {#if searching}Suche läuft… {results.length} Treffer{:else}Suche beendet: {results.length} Treffer{/if}
+    </p>
+    {#if current.errors?.length}
+      <ul class="notices" aria-label="Server ohne Ergebnis">
+        {#each current.errors as f (f.server)}<li>{failureText(f)}</li>{/each}
+      </ul>
+    {/if}
+  {/if}
+
+  {#if searching && !results.length}
     <div class="skeleton" aria-hidden="true"><i></i><i></i><i></i></div>
   {:else if searched && !results.length}
     <p class="empty">Keine Treffer für «{lastQuery}».</p>
@@ -307,4 +335,6 @@
   .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); animation: pulse 1.2s ease-in-out infinite; } .dot.err { background: var(--err); }
   @keyframes pulse { 50% { opacity: 0.35; } }
   @media (prefers-reduced-motion: reduce) { .dot.warn { animation: none; } }
+  .progress { margin: 0.25rem 0 0.5rem; color: var(--muted); font-size: 0.85rem; }
+  .notices { margin: 0 0 0.75rem; padding-left: 1.1rem; color: var(--warn); font-size: 0.8rem; }
 </style>
