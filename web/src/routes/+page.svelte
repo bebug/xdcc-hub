@@ -33,7 +33,31 @@
     if (!r.ok) error = await r.text();
   }
 
+  let qEl;
+
+  function onKey(e) {
+    const t = e.target;
+    const typing = t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+    if (e.key === '/' && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      qEl?.focus();
+    }
+  }
+
+  function toggleTheme() {
+    const root = document.documentElement;
+    const light = root.dataset.theme
+      ? root.dataset.theme === 'light'
+      : matchMedia('(prefers-color-scheme: light)').matches;
+    root.dataset.theme = light ? 'dark' : 'light';
+    try { localStorage.setItem('theme', root.dataset.theme); } catch {}
+  }
+
   onMount(() => {
+    try {
+      const saved = localStorage.getItem('theme');
+      if (saved) document.documentElement.dataset.theme = saved;
+    } catch {}
     const es = new EventSource('/api/events');
     es.addEventListener('download', (ev) => {
       const d = parseDownloadEvent(ev.data);
@@ -43,13 +67,21 @@
   });
 </script>
 
+<svelte:window onkeydown={onKey} />
+
+<header class="top">
+  <div class="bar">
+    <h1><span class="logo" aria-hidden="true">▾</span> xdcc-hub</h1>
+    <form role="search" onsubmit={search}>
+      <label for="q" class="sr">Suche</label>
+      <input id="q" type="search" bind:value={q} bind:this={qEl} placeholder="Suche…  ( / )" />
+      <button type="submit" class="primary" disabled={searching}>{searching ? 'suche…' : 'Suchen'}</button>
+    </form>
+    <button type="button" class="icon" onclick={toggleTheme} aria-label="Farbschema wechseln" title="Farbschema wechseln">◐</button>
+  </div>
+</header>
+
 <main>
-  <h1>xdcc-hub</h1>
-  <form role="search" onsubmit={search}>
-    <label for="q">Suche</label>
-    <input id="q" type="search" bind:value={q} placeholder="Suche…" />
-    <button type="submit" disabled={searching}>{searching ? 'suche…' : 'Suchen'}</button>
-  </form>
   {#if error}<p class="err" role="alert">{error}</p>{/if}
 
   {#if results.length}
@@ -89,11 +121,24 @@
 </main>
 
 <style>
-  main { font-family: system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
-  input { width: 60%; padding: 0.4rem; }
+  .top { position: sticky; top: 0; z-index: 10; background: var(--card); border-bottom: 1px solid var(--border); }
+  .bar { max-width: 64rem; margin: 0 auto; padding: 0.75rem 1rem; display: flex; align-items: center; gap: 1rem; }
+  h1 { margin: 0; font-size: 1.15rem; white-space: nowrap; }
+  .logo { color: var(--accent); }
+  form { flex: 1; display: flex; gap: 0.5rem; }
+  input[type='search'] {
+    flex: 1; min-width: 0; font: inherit; font-size: 1.05rem; padding: 0.55rem 0.8rem;
+    color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
+  }
+  input[type='search']::placeholder { color: var(--muted); }
+  .icon { width: 2.4rem; padding: 0.4rem 0; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  main { max-width: 64rem; margin: 1.25rem auto; padding: 0 1rem; }
   table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
-  caption { text-align: left; font-weight: bold; }
-  th, td { text-align: left; padding: 0.3rem 0.5rem; border-bottom: 1px solid #ddd; }
-  .dl { margin: 0.4rem 0; }
-  .err { color: #b00; }
+  caption { text-align: left; font-weight: bold; color: var(--muted); padding-bottom: 0.4rem; }
+  th, td { text-align: left; padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  .dl { margin: 0.4rem 0; padding: 0.5rem 0.75rem; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); }
+  .err { color: var(--err); }
+  @media (max-width: 40rem) { .bar { flex-wrap: wrap; } form { order: 3; flex-basis: 100%; } }
 </style>
