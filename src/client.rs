@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio_util::codec::{Framed, LinesCodec};
+use tokio_util::codec::Framed;
 
 /// Plain TCP or TLS, behind one type.
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -28,7 +28,7 @@ pub struct Endpoint {
 }
 
 pub struct Client {
-    framed: Framed<Box<dyn Io>, LinesCodec>,
+    framed: Framed<Box<dyn Io>, IrcCodec>,
     pub nick: String,
 }
 
@@ -80,7 +80,7 @@ impl Client {
                 Box::new(tls)
             }
         };
-        let mut framed = Framed::new(stream, LinesCodec::new_with_max_length(8192));
+        let mut framed = Framed::new(stream, IrcCodec::default());
         let mut idx = 0;
         let first = nicks.first().context("no nick configured")?;
         framed
@@ -165,7 +165,7 @@ fn rustls_name(host: &str) -> Result<tokio_rustls::rustls::pki_types::ServerName
         .map_err(|e| anyhow::anyhow!("invalid TLS server name '{host}': {e}"))
 }
 
-async fn pong(framed: &mut Framed<Box<dyn Io>, LinesCodec>, ping: &Message) -> Result<()> {
+async fn pong(framed: &mut Framed<Box<dyn Io>, IrcCodec>, ping: &Message) -> Result<()> {
     let token = ping.params.first().map(String::as_str).unwrap_or("");
     framed
         .send(Message::new("PONG", &[token]).to_string())
@@ -173,8 +173,152 @@ async fn pong(framed: &mut Framed<Box<dyn Io>, LinesCodec>, ping: &Message) -> R
     Ok(())
 }
 
+/// Longest line we accept (IRCv3 tags may bring it up to 8191 bytes); longer ones are dropped.
+const MAX_LINE: usize = 8192;
+
+/// Line codec for IRC: lines end in `\n` (a preceding `\r` is removed). IRC has no fixed
+/// character set: many networks send Latin-1/CP1252 (nicks, topics, bot output) next to UTF-8, so
+/// a line that is not valid UTF-8 is decoded as Windows-1252 instead of killing the connection
+/// ("Unable to decode input as UTF8"). Oversized lines are skipped, not fatal.
+#[derive(Default)]
+pub struct IrcCodec {
+    /// Currently skipping the rest of an oversized line.
+    skipping: bool,
+}
+
+/// Windows-1252 for the bytes 0x80..=0x9F (the rest equals Latin-1); undefined bytes become U+FFFD.
+const CP1252_HIGH: [char; 32] = [
+    '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}', '\u{017D}', '\u{FFFD}',
+    '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
+];
+
+/// UTF-8 if valid, otherwise Windows-1252.
+pub fn decode_line(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes
+            .iter()
+            .map(|&b| match b {
+                0x80..=0x9F => CP1252_HIGH[(b - 0x80) as usize],
+                _ => b as char,
+            })
+            .collect(),
+    }
+}
+
+impl tokio_util::codec::Decoder for IrcCodec {
+    type Item = String;
+    type Error = std::io::Error;
+
+    fn decode(&mut self, buf: &mut bytes::BytesMut) -> std::io::Result<Option<String>> {
+        loop {
+            let Some(nl) = buf.iter().position(|&b| b == b'\n') else {
+                if buf.len() > MAX_LINE {
+                    buf.clear(); // no newline in sight: drop what we have, keep skipping
+                    self.skipping = true;
+                }
+                return Ok(None);
+            };
+            let mut line = buf.split_to(nl + 1);
+            if std::mem::take(&mut self.skipping) || line.len() > MAX_LINE {
+                continue; // tail (or whole) of an oversized line
+            }
+            line.truncate(nl);
+            if line.last() == Some(&b'\r') {
+                line.truncate(nl - 1);
+            }
+            return Ok(Some(decode_line(&line)));
+        }
+    }
+
+    fn decode_eof(&mut self, buf: &mut bytes::BytesMut) -> std::io::Result<Option<String>> {
+        match self.decode(buf)? {
+            Some(l) => Ok(Some(l)),
+            None if buf.is_empty() || self.skipping => Ok(None),
+            None => {
+                let rest = buf.split();
+                Ok(Some(decode_line(rest.strip_suffix(b"\r").unwrap_or(&rest))))
+            }
+        }
+    }
+}
+
+impl<T: AsRef<str>> tokio_util::codec::Encoder<T> for IrcCodec {
+    type Error = std::io::Error;
+
+    fn encode(&mut self, line: T, dst: &mut bytes::BytesMut) -> std::io::Result<()> {
+        dst.extend_from_slice(line.as_ref().as_bytes());
+        dst.extend_from_slice(b"\r\n");
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use bytes::BytesMut;
+    use tokio_util::codec::{Decoder, Encoder};
+
+    use super::{IrcCodec, MAX_LINE, decode_line};
+
+    fn feed(c: &mut IrcCodec, b: &[u8]) -> Vec<String> {
+        let mut buf = BytesMut::from(b);
+        let mut out = vec![];
+        while let Some(l) = c.decode(&mut buf).unwrap() {
+            out.push(l);
+        }
+        out
+    }
+
+    #[test]
+    fn utf8_and_latin1_lines_both_decode() {
+        let mut c = IrcCodec::default();
+        let got = feed(&mut c, b":a PRIVMSG #c :h\xc3\xa9llo\r\n:a NOTICE me :caf\xe9 \x93quoted\x94 \x80\r\nPING :x\n");
+        assert_eq!(
+            got,
+            vec![
+                ":a PRIVMSG #c :héllo",
+                ":a NOTICE me :café \u{201C}quoted\u{201D} \u{20AC}",
+                "PING :x"
+            ]
+        );
+        assert_eq!(
+            decode_line(b"\x81\x8d"),
+            "\u{FFFD}\u{FFFD}",
+            "undefined CP1252 bytes never panic"
+        );
+    }
+
+    #[test]
+    fn partial_lines_wait_and_oversized_lines_are_skipped() {
+        let mut c = IrcCodec::default();
+        let mut buf = BytesMut::from(&b"PING :a"[..]);
+        assert_eq!(c.decode(&mut buf).unwrap(), None);
+        buf.extend_from_slice(b"bc\r\nNEXT\r\n");
+        assert_eq!(c.decode(&mut buf).unwrap().as_deref(), Some("PING :abc"));
+        assert_eq!(c.decode(&mut buf).unwrap().as_deref(), Some("NEXT"));
+        // a monster line arriving in pieces is dropped, the following line survives
+        let mut buf = BytesMut::from(vec![b'x'; MAX_LINE + 10].as_slice());
+        assert_eq!(c.decode(&mut buf).unwrap(), None);
+        buf.extend_from_slice(b"yyyy\r\nOK\r\n");
+        assert_eq!(c.decode(&mut buf).unwrap().as_deref(), Some("OK"));
+        // ... and a monster line that arrives complete
+        let mut big = vec![b'z'; MAX_LINE + 5];
+        big.extend_from_slice(b"\r\nAFTER\r\n");
+        assert_eq!(feed(&mut c, &big), vec!["AFTER"]);
+    }
+
+    #[test]
+    fn encodes_with_crlf() {
+        let mut buf = BytesMut::new();
+        IrcCodec::default().encode("JOIN #a", &mut buf).unwrap();
+        assert_eq!(&buf[..], b"JOIN #a\r\n");
+    }
+}
+
+#[cfg(test)]
+mod tests_conn {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
@@ -206,6 +350,42 @@ mod tests {
     }
 
     /// Fake server: rejects first nick with 433, welcomes second, pings, expects PONG.
+    /// The abandoned-irc.net case: a Latin-1 byte in the welcome text used to end the connection
+    /// with "Unable to decode input as UTF8".
+    #[tokio::test]
+    async fn latin1_bytes_from_the_server_do_not_break_the_connection() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.starts_with("USER ") {
+                    w.write_all(b":s NOTICE * :*** Welcome to caf\xe9 \x93net\x94\r\n")
+                        .await
+                        .unwrap();
+                    w.write_all(b":s 001 me :Welcome\r\n:s 372 me :- Motd with \xfc and \xe4\r\n")
+                        .await
+                        .unwrap();
+                    w.write_all(b":Bot!b@h PRIVMSG #a :xdcc send #1 [1M] na\xefve.mkv\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let mut c = Client::connect(&addr, &["me".to_string()]).await.unwrap();
+        let m = c.next_message().await.unwrap().unwrap();
+        assert_eq!(m.command, "372");
+        assert!(m.params.last().unwrap().contains("with ü and ä"));
+        let m = c.next_message().await.unwrap().unwrap();
+        assert!(
+            m.params.last().unwrap().ends_with("naïve.mkv"),
+            "{:?}",
+            m.params
+        );
+    }
+
     #[tokio::test]
     async fn nick_fallback_and_ping() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();

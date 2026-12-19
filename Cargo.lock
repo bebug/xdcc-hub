@@ -1486,6 +1486,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64",
+ "bytes",
  "fs4",
  "futures-util",
  "mdns-sd",

@@ -194,6 +194,9 @@ impl Hub {
     }
 }
 
+/// A connection that lasted this long counts as healthy: the reconnect delay starts over.
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+
 async fn run(
     server: Server,
     accounts: Arc<Mutex<AccountStore>>,
@@ -205,16 +208,13 @@ async fn run(
     let mut backoff = Backoff::new(spec.backoff_base, spec.backoff_max);
     loop {
         status.send_modify(|s| s.begin_connect());
-        let r = session(
-            &server,
-            &spec,
-            &accounts,
-            &mut cmd_rx,
-            &events,
-            &status,
-            &mut backoff,
-        )
-        .await;
+        let started = std::time::Instant::now();
+        let r = session(&server, &spec, &accounts, &mut cmd_rx, &events, &status).await;
+        // only a connection that stayed up resets the backoff: a server that drops us right after
+        // login (and a client that reconnects every second) would be flood-throttled
+        if started.elapsed() >= STABLE_AFTER {
+            backoff.reset();
+        }
         let why = match r {
             Ok(()) => "connection closed by server".to_string(),
             Err(e) => format!("{e:#}"),
@@ -232,7 +232,6 @@ async fn session(
     cmd_rx: &mut mpsc::Receiver<Message>,
     events: &broadcast::Sender<Message>,
     status: &watch::Sender<ServerStatus>,
-    backoff: &mut Backoff,
 ) -> Result<()> {
     let ep = Endpoint {
         addr: spec.addr.clone(),
@@ -241,7 +240,6 @@ async fn session(
     };
     let mut c = Client::connect_to(&ep, &spec.nicks).await?;
     authenticate(&mut c, &server.id, &server.auth, accounts).await?;
-    backoff.reset();
     while cmd_rx.try_recv().is_ok() {} // drop commands queued for the previous connection
     let me = c.nick.clone();
     status.send_modify(|s| s.set_connected(&me));
@@ -316,6 +314,48 @@ pub(crate) mod tests {
 
     /// Fake server: welcome, accept JOIN #a, then drop the first connection; the second one is
     /// kept open. The status must go Connected/Joined -> Disconnected -> Connected/Joined.
+    /// A server that drops us right after login must not see a reconnect every second (flood
+    /// throttling, "Connection reset by peer"): the delay keeps growing until a connection is stable.
+    #[tokio::test]
+    async fn reconnect_delay_keeps_growing_while_connections_do_not_last() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                tx.send(std::time::Instant::now()).unwrap();
+                let (r, mut w) = s.into_split();
+                let mut r = BufReader::new(r).lines();
+                while let Ok(Some(line)) = r.next_line().await {
+                    if line.starts_with("NICK") {
+                        w.write_all(b":s 001 n :hi\r\n").await.unwrap();
+                        break; // welcome, then hang up
+                    }
+                }
+            }
+        });
+        let _h = spawn(server_json(port, "n", &["#a"]), no_accounts());
+        let mut t = vec![];
+        while t.len() < 3 {
+            t.push(
+                tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let (g1, g2) = (t[1] - t[0], t[2] - t[1]);
+        assert!(
+            g1 >= Duration::from_millis(1800),
+            "first retry waits the base delay: {g1:?}"
+        );
+        assert!(
+            g2 >= g1 + Duration::from_millis(1500),
+            "second retry waits longer (no reset after a short session): {g1:?} then {g2:?}"
+        );
+    }
+
     #[tokio::test]
     async fn reconnects_rejoins_and_reports_status() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();

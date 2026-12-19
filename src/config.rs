@@ -479,8 +479,8 @@ impl Server {
             join_delay: Duration::from_millis(self.join_delay_ms),
             join_retry: (self.join_retry_secs > 0)
                 .then(|| Duration::from_secs(self.join_retry_secs)),
-            backoff_base: Duration::from_secs(1),
-            backoff_max: Duration::from_secs(60),
+            backoff_base: Duration::from_secs(2),
+            backoff_max: Duration::from_secs(300),
         }
     }
 }
