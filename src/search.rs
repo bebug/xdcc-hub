@@ -85,6 +85,14 @@ pub fn strip_formatting(s: &str) -> String {
     out
 }
 
+/// Does `name` contain every word of `query`? Case-insensitive; `.`, `_`, `-` count as spaces, so
+/// "big buck" matches "Big.Buck.Bunny.mkv". An empty query matches everything.
+pub fn matches_query(name: &str, query: &str) -> bool {
+    let norm = |s: &str| s.to_lowercase().replace(['.', '_', '-'], " ");
+    let name = norm(name);
+    norm(query).split_whitespace().all(|w| name.contains(w))
+}
+
 /// Drop duplicates (same server, bot, pack), keeping first occurrence.
 pub fn dedupe(results: Vec<SearchResult>) -> Vec<SearchResult> {
     let mut seen = HashSet::new();
@@ -97,6 +105,20 @@ pub fn dedupe(results: Vec<SearchResult>) -> Vec<SearchResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_query_words() {
+        assert!(matches_query("Big.Buck.Bunny.2008.1080p.mkv", "big buck"));
+        assert!(matches_query(
+            "Big.Buck.Bunny.2008.1080p.mkv",
+            "BUNNY 1080p"
+        ));
+        assert!(matches_query("Big_Band-Live.mp3", "band live"));
+        assert!(matches_query("anything", "  "));
+        // reply to somebody else's search: unrelated word -> dropped
+        assert!(!matches_query("Sintel.2010.720p.mkv", "big buck"));
+        assert!(!matches_query("Big.Buck.Bunny.mkv", "big sintel"));
+    }
     use crate::config::Search;
 
     fn chan() -> Channel {
@@ -105,6 +127,7 @@ mod tests {
             search: Search {
                 command: "@find {query}".into(),
                 reply: "channel".into(),
+                match_query: true,
             },
             result_pattern: r"xdcc send #(?P<pack>\d+)\s+\[(?P<size>[^\]]+)\]\s+(?P<name>.+)$"
                 .into(),

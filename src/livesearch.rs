@@ -3,7 +3,7 @@
 
 use crate::config::{Channel, Server};
 use crate::irc::Message;
-use crate::search::{ResultParser, SearchResult, dedupe, render_command};
+use crate::search::{ResultParser, SearchResult, dedupe, matches_query, render_command};
 use crate::status::{ChanState, ConnState};
 use crate::supervisor::{Hub, ServerHandle};
 use anyhow::{Result, bail};
@@ -75,6 +75,7 @@ pub async fn search_server(
             .iter()
             .find(|(ch, _)| ch.name.eq_ignore_ascii_case(target))
             && let Some(r) = p.parse(&server.id, &ch.name, bot, text)
+            && (!ch.search.match_query || matches_query(&r.name, query))
         {
             results.push(r);
         }
@@ -144,10 +145,10 @@ mod tests {
                 } else if line == "JOIN #a" {
                     w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
                 } else if line == "PRIVMSG #a :@find x" {
-                    let l = ":Bot!b@h PRIVMSG #a :xdcc send #1 [1MB] one.mkv\r\n\
-                             :Bot!b@h PRIVMSG #a :xdcc send #1 [1MB] one.mkv\r\n\
+                    let l = ":Bot!b@h PRIVMSG #a :xdcc send #1 [1MB] one.x.mkv\r\n\
+                             :Bot!b@h PRIVMSG #a :xdcc send #1 [1MB] one.x.mkv\r\n\
                              :Bot!b@h PRIVMSG #a :chatter\r\n\
-                             :Bot!b@h PRIVMSG #a :xdcc send #2 [2MB] two.mkv\r\n";
+                             :Bot!b@h PRIVMSG #a :xdcc send #2 [2MB] two.x.mkv\r\n";
                     w.write_all(l.as_bytes()).await.unwrap();
                 }
             }
@@ -163,8 +164,85 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(r.len(), 2);
-        assert_eq!(r[1].name, "two.mkv");
+        assert_eq!(r[1].name, "two.x.mkv");
         assert_eq!(r[0].bot, "Bot");
+    }
+
+    /// Bots answer EVERY user's search in the channel. Replies that do not contain our query
+    /// words (= answers to somebody else) must not show up in our results.
+    #[tokio::test]
+    async fn ignores_replies_to_other_users_searches() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            while let Some(line) = r.next_line().await.unwrap() {
+                if line.starts_with("NICK") {
+                    w.write_all(b":s 001 me :hi\r\n").await.unwrap();
+                } else if line == "JOIN #a" {
+                    w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
+                } else if line == "PRIVMSG #a :@find big buck" {
+                    let l = ":Bot!b@h PRIVMSG #a :xdcc send #1 [1MB] Big.Buck.Bunny.mkv\r\n\
+                             :Bot!b@h PRIVMSG #a :xdcc send #2 [2MB] Sintel.2010.mkv\r\n\
+                             :Bot!b@h PRIVMSG #a :xdcc send #3 [3MB] Tears.of.Steel.mkv\r\n";
+                    w.write_all(l.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let c = cfg(port, "me");
+        let hub = Hub::start(&c.servers, &no_accounts());
+        let r = search_server(
+            hub.get("fake").unwrap(),
+            &c.servers[0],
+            "big buck",
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].name, "Big.Buck.Bunny.mkv");
+    }
+
+    /// Two searches at the same time on the same server must not receive each other's results.
+    #[tokio::test]
+    async fn concurrent_searches_do_not_mix() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            while let Some(line) = r.next_line().await.unwrap() {
+                if line.starts_with("NICK") {
+                    w.write_all(b":s 001 me :hi\r\n").await.unwrap();
+                } else if line == "JOIN #a" {
+                    w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
+                } else if let Some(q) = line.strip_prefix("PRIVMSG #a :@find ") {
+                    let name = if q == "alpha" {
+                        "Alpha.File.mkv"
+                    } else {
+                        "Beta.File.mkv"
+                    };
+                    let n = if q == "alpha" { 1 } else { 2 };
+                    let l = format!(":Bot!b@h PRIVMSG #a :xdcc send #{n} [1MB] {name}\r\n");
+                    w.write_all(l.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let c = cfg(port, "me");
+        let hub = Hub::start(&c.servers, &no_accounts());
+        let h = hub.get("fake").unwrap();
+        let (a, b) = tokio::join!(
+            search_server(h, &c.servers[0], "alpha", Duration::from_millis(400)),
+            search_server(h, &c.servers[0], "beta", Duration::from_millis(400)),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].name, "Alpha.File.mkv");
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert_eq!(b[0].name, "Beta.File.mkv");
     }
 
     /// A channel the server refuses (474) is skipped, and if nothing is joined we get an error.

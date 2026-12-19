@@ -68,6 +68,14 @@ pub struct Channel {
 pub struct Search {
     pub command: String,
     pub reply: String,
+    /// Keep only results whose name contains every query word. Protects against replies the
+    /// bots send to OTHER users' searches in the same channel. Default: on.
+    #[serde(default = "default_true")]
+    pub match_query: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, thiserror::Error)]
