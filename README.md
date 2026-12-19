@@ -90,6 +90,13 @@ Without `web_auth` and with a non-local `bind` the app logs a warning at start.
 - `download.risky_files` (`"warn"` default | `"block"`): file names with executable types (exe, msi, bat, apk,
   sh ... or a double extension like `film.mp4.exe`) are marked red and need a confirmation in the UI;
   `block` refuses them when the bot offers them. See [`SECURITY.md`](SECURITY.md) for the threat model.
+- `search.min_gap_ms` (default 8000): minimum time between two search commands on the same server. Channels ban
+  for repeated identical messages ("duplicate"); a search started too early simply waits. `0` turns it off.
+- Banned channels (IRC error 474) are not retried every `join_retry_secs`: a retry only repeats the offence.
+- NickServ: the register/identify commands are raw IRC lines with `{account}`, `{password}` and `{email}`
+  placeholders. The default is `PRIVMSG NickServ :...` (same as `/msg NickServ ...`); `NICKSERV REGISTER {password} {email}`
+  (the `/nickserv` alias) or Atheme syntax `PRIVMSG NickServ :REGISTER {account} {password} {email}` work too.
+  Every NickServ answer is written to the log (password blanked), so an unknown answer is visible.
 - `download.scan` (optional, **off by default**): virus scan of finished downloads with a running ClamAV
   daemon. `{"enabled": true, "clamd": "/var/run/clamav/clamd.ctl"}` (unix socket path, or `host:port`),
   `max_size_mb` (25, matches clamd's default `StreamMaxLength`; raise both for bigger files),

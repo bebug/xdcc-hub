@@ -46,6 +46,8 @@ pub struct ServerHandle {
     events: broadcast::Sender<Message>,
     status: watch::Receiver<ServerStatus>,
     search_lock: Arc<tokio::sync::Mutex<()>>,
+    /// When the last search command went out (for `search.min_gap_ms`).
+    last_search: Arc<Mutex<Option<std::time::Instant>>>,
     /// One lock per bot nick (lower case): a bot serves one transfer per user at a time.
     bot_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     _guard: Arc<AbortOnDrop>,
@@ -60,6 +62,21 @@ impl ServerHandle {
     /// search collects replies nobody else may send a query on this connection.
     pub async fn lock_search(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.search_lock).lock_owned().await
+    }
+
+    /// Wait until at least `gap` has passed since the previous search command on this server and
+    /// remember now as the new send time. Channels ban for repeated identical messages ("duplicate"),
+    /// so searches must not follow each other too fast. Call while holding the search lock.
+    pub async fn pace_search(&self, gap: std::time::Duration) {
+        let wait = {
+            let last = self.last_search.lock().unwrap();
+            last.map(|t| (t + gap).saturating_duration_since(std::time::Instant::now()))
+        };
+        if let Some(w) = wait.filter(|w| !w.is_zero()) {
+            tracing::info!(server = %self.id, wait_ms = w.as_millis() as u64, "search paced to avoid flood protection");
+            tokio::time::sleep(w).await;
+        }
+        *self.last_search.lock().unwrap() = Some(std::time::Instant::now());
     }
 
     /// The lock that serializes downloads from the same bot (two concurrent requests would
@@ -140,6 +157,7 @@ pub fn spawn(server: Server, accounts: Arc<Mutex<AccountStore>>) -> ServerHandle
         events,
         status: status_rx,
         search_lock: Arc::default(),
+        last_search: Arc::default(),
         bot_locks: Arc::default(),
         _guard: Arc::new(AbortOnDrop(task.abort_handle())),
     }

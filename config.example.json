@@ -62,7 +62,8 @@
     "first_wait_ms": 15000,
     "idle_ms": 5000,
     "max_ms": 45000,
-    "max_queued": 10
+    "max_queued": 10,
+    "min_gap_ms": 8000
   },
   "download": {
     "offer_wait_ms": 1800000,

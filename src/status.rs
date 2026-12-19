@@ -100,7 +100,11 @@ impl ServerStatus {
         }
         self.channels
             .iter()
-            .filter(|c| c.state == ChanState::Failed)
+            // 474 = banned: retrying only repeats the offence, the user has to fix it
+            .filter(|c| {
+                c.state == ChanState::Failed
+                    && !c.error.as_deref().is_some_and(|e| e.contains("474"))
+            })
             .map(|c| c.name.clone())
             .collect()
     }
@@ -176,6 +180,24 @@ mod tests {
         // someone else joining changes nothing; repeating changes nothing
         assert!(!s.apply("me", &p(":other!u@h JOIN #b")));
         assert!(!s.apply("me", &p(":me!u@h JOIN #a")));
+    }
+
+    #[test]
+    fn banned_channels_are_not_retried_but_other_failures_are() {
+        let mut s = st();
+        s.state = ConnState::Connected;
+        s.apply("me", &p(":srv 474 me #b :Cannot join channel (+b)"));
+        assert!(
+            s.failed_channels().is_empty(),
+            "a ban is not retried: {:?}",
+            s.failed_channels()
+        );
+        s.apply("me", &p(":srv 471 me #a :Cannot join channel (+l)"));
+        assert_eq!(
+            s.failed_channels(),
+            vec!["#a".to_string()],
+            "a full channel may free up"
+        );
     }
 
     #[test]

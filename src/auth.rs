@@ -53,7 +53,7 @@ pub fn identify_message(auth: &Auth, account: &str, password: &str) -> Result<Op
 }
 
 /// The REGISTER message (only if `auto_register` is enabled and a template is configured).
-pub fn register_message(auth: &Auth, password: &str) -> Result<Option<Message>> {
+pub fn register_message(auth: &Auth, account: &str, password: &str) -> Result<Option<Message>> {
     if auth.method != "nickserv" || !auth.auto_register {
         return Ok(None);
     }
@@ -62,7 +62,15 @@ pub fn register_message(auth: &Auth, password: &str) -> Result<Option<Message>> 
         .as_deref()
         .context("auto_register needs register_command")?;
     let email = auth.email.as_deref().context("auto_register needs email")?;
-    render(tpl, &[("password", password), ("email", email)]).map(Some)
+    render(
+        tpl,
+        &[
+            ("account", account),
+            ("password", password),
+            ("email", email),
+        ],
+    )
+    .map(Some)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -111,6 +119,10 @@ pub fn classify(m: &Message) -> Option<Reply> {
         "cannot",
         "can't",
         "not logged",
+        "syntax",
+        "insufficient",
+        "unknown command",
+        "not enough",
     ];
     const OK: &[&str] = &[
         "now logged in",
@@ -126,21 +138,30 @@ pub fn classify(m: &Message) -> Option<Reply> {
     OK.iter().any(|w| text.contains(w)).then_some(Reply::Ok)
 }
 
-async fn wait_reply(c: &mut Client, wait: Duration) -> Result<Reply> {
+/// Wait for NickServ's verdict. Every NickServ message is logged (with the password blanked out),
+/// so an answer the app does not understand is still visible in the log.
+async fn wait_reply(c: &mut Client, wait: Duration, password: &str) -> Result<Reply> {
     let fut = async {
         loop {
             let m = c
                 .next_message()
                 .await?
                 .context("connection closed while waiting for NickServ")?;
+            if m.nick().is_some_and(|n| n.eq_ignore_ascii_case("NickServ")) {
+                let text = m.params.last().map(String::as_str).unwrap_or("");
+                tracing::info!("NickServ: {}", text.replace(password, "<password>"));
+            }
             if let Some(r) = classify(&m) {
                 return anyhow::Ok(r);
             }
         }
     };
-    tokio::time::timeout(wait, fut)
-        .await
-        .map_err(|_| anyhow::anyhow!("no reply from NickServ within {} ms", wait.as_millis()))?
+    tokio::time::timeout(wait, fut).await.map_err(|_| {
+        anyhow::anyhow!(
+            "no usable reply from NickServ within {} ms (see the NickServ lines in the log)",
+            wait.as_millis()
+        )
+    })?
 }
 
 /// Log in on an already registered connection (after 001, before JOIN).
@@ -175,9 +196,10 @@ pub async fn authenticate(
     };
 
     if !registered && auth.auto_register {
-        let reg = register_message(auth, &password)?.context("register_command missing")?;
+        let reg =
+            register_message(auth, &account, &password)?.context("register_command missing")?;
         c.send(&reg).await?;
-        return match wait_reply(c, wait).await? {
+        return match wait_reply(c, wait, &password).await? {
             Reply::Ok => {
                 store.lock().unwrap().mark_registered(server_id)?;
                 Ok(AuthState::Registered)
@@ -188,7 +210,7 @@ pub async fn authenticate(
 
     let id = identify_message(auth, &account, &password)?.context("identify message")?;
     c.send(&id).await?;
-    match wait_reply(c, wait).await? {
+    match wait_reply(c, wait, &password).await? {
         Reply::Ok => Ok(AuthState::Identified),
         Reply::Err(e) => bail!("server '{server_id}': IDENTIFY failed: {e}"),
     }
@@ -203,6 +225,42 @@ mod tests {
             method: "nickserv".into(),
             ..Auth::default()
         }
+    }
+
+    #[test]
+    fn syntax_complaints_are_errors_and_register_can_use_the_account() {
+        let n = |t: &str| Message::parse(&format!(":NickServ!s@h NOTICE me :{t}")).unwrap();
+        for t in [
+            "Syntax: REGISTER <account> <password> <email>",
+            "Insufficient parameters for REGISTER.",
+            "Unknown command REGISTER. \"/msg NickServ HELP\" for help.",
+        ] {
+            assert!(matches!(classify(&n(t)), Some(Reply::Err(_))), "{t}");
+        }
+        // networks with account-first syntax (Atheme): {account} in register_command
+        let a = Auth {
+            method: "nickserv".into(),
+            auto_register: true,
+            register_command: Some(
+                "PRIVMSG NickServ :REGISTER {account} {password} {email}".into(),
+            ),
+            email: Some("a@b.c".into()),
+            ..Auth::default()
+        };
+        let m = register_message(&a, "mynick", "pw").unwrap().unwrap();
+        assert_eq!(m.to_string(), "PRIVMSG NickServ :REGISTER mynick pw a@b.c");
+        // raw alias command instead of PRIVMSG
+        let a = Auth {
+            register_command: Some("NICKSERV REGISTER {password} {email}".into()),
+            ..a
+        };
+        assert_eq!(
+            register_message(&a, "mynick", "pw")
+                .unwrap()
+                .unwrap()
+                .to_string(),
+            "NICKSERV REGISTER pw a@b.c"
+        );
     }
 
     #[test]
@@ -226,9 +284,13 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(register_message(&Auth::default(), "x").unwrap().is_none());
+        assert!(
+            register_message(&Auth::default(), "me", "x")
+                .unwrap()
+                .is_none()
+        );
         // nickserv but auto_register off
-        assert!(register_message(&nickserv(), "x").unwrap().is_none());
+        assert!(register_message(&nickserv(), "me", "x").unwrap().is_none());
     }
 
     #[test]
@@ -239,10 +301,10 @@ mod tests {
             email: Some("a@b.invalid".into()),
             ..nickserv()
         };
-        let m = register_message(&a, "pw").unwrap().unwrap();
+        let m = register_message(&a, "me", "pw").unwrap().unwrap();
         assert_eq!(m.params[1], "REGISTER pw a@b.invalid");
         let a = Auth { email: None, ..a };
-        assert!(register_message(&a, "pw").is_err());
+        assert!(register_message(&a, "me", "pw").is_err());
     }
 
     #[test]

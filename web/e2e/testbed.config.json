@@ -107,7 +107,8 @@
     "first_wait_ms": 3000,
     "idle_ms": 1500,
     "max_ms": 8000,
-    "max_queued": 10
+    "max_queued": 10,
+    "min_gap_ms": 0
   },
   "download": {
     "passive_ip": "127.0.0.1",

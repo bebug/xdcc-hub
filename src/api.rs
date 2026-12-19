@@ -552,9 +552,38 @@ impl AppState {
 /// Wrap the finished router (including the UI fallback) so that no response misses them.
 pub fn harden(app: Router) -> Router {
     app.layer(axum::middleware::map_response(security_headers))
+        .layer(axum::middleware::from_fn(log_failures))
+}
+
+/// Log requests that end in an error (4xx except the usual 401 challenge, and 5xx) with method, path,
+/// status and Host header, so "it does not work from my other computer" is visible in the log.
+/// Query strings and credentials are never logged.
+async fn log_failures(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("-")
+        .to_string();
+    let res = next.run(req).await;
+    let s = res.status();
+    if s.is_server_error() {
+        tracing::error!(%method, %path, %host, status = s.as_u16(), "request failed");
+    } else if s.is_client_error() && s != StatusCode::UNAUTHORIZED && s != StatusCode::NOT_FOUND {
+        tracing::warn!(%method, %path, %host, status = s.as_u16(), "request refused");
+    }
+    res
 }
 
 async fn security_headers(mut res: axum::response::Response) -> axum::response::Response {
+    if res.status().is_server_error() {
+        tracing::error!(status = res.status().as_u16(), "server error response");
+    }
     use axum::http::HeaderValue;
     const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; \
         img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; \

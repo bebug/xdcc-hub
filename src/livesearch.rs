@@ -41,6 +41,8 @@ pub struct Timing {
     pub idle: Duration,
     /// Never longer than this in total.
     pub max: Duration,
+    /// Minimum time between two search commands on the same server (flood protection).
+    pub min_gap: Duration,
 }
 
 impl Timing {
@@ -50,6 +52,7 @@ impl Timing {
             first_wait: d,
             idle: d,
             max: d,
+            min_gap: Duration::ZERO,
         }
     }
 }
@@ -60,6 +63,7 @@ impl From<&crate::config::SearchSettings> for Timing {
             first_wait: Duration::from_millis(s.first_wait_ms),
             idle: Duration::from_millis(s.idle_ms),
             max: Duration::from_millis(s.max_ms),
+            min_gap: Duration::from_millis(s.min_gap_ms),
         }
     }
 }
@@ -120,6 +124,7 @@ pub async fn search_server_stream(
         parsers.push((*ch, ResultParser::new(ch)?));
     }
 
+    h.pace_search(timing.min_gap).await;
     let me = status.nick.clone().unwrap_or_default();
     let mut rx = h.subscribe(); // before sending, so no reply is missed
     for ch in &joined {
@@ -519,6 +524,42 @@ mod tests {
         (v, took)
     }
 
+    #[tokio::test]
+    async fn consecutive_searches_on_one_server_respect_min_gap() {
+        let port = slow_bot(vec![50]).await;
+        let c = cfg(port, "me");
+        let hub = Hub::start(&c.servers, &no_accounts());
+        let h = hub.get("fake").unwrap();
+        let t = Timing {
+            first_wait: ms(1000),
+            idle: ms(100),
+            max: ms(2000),
+            min_gap: ms(700),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let t0 = std::time::Instant::now();
+        search_server_stream(h, &c.servers[0], "x", t, &tx)
+            .await
+            .unwrap();
+        let first_done = t0.elapsed();
+        assert!(
+            first_done < ms(700),
+            "the first search is not delayed: {first_done:?}"
+        );
+        // the second command may only go out 700 ms after the first one was sent
+        let before = std::time::Instant::now();
+        search_server_stream(h, &c.servers[0], "x", t, &tx)
+            .await
+            .unwrap();
+        let second = before.elapsed();
+        assert!(
+            t0.elapsed() >= ms(700) + ms(50),
+            "gap kept: {:?}",
+            t0.elapsed()
+        );
+        assert!(second >= ms(400), "second search had to wait: {second:?}");
+    }
+
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
     }
@@ -532,6 +573,7 @@ mod tests {
             first_wait: ms(2000),
             idle: ms(300),
             max: ms(5000),
+            min_gap: Duration::ZERO,
         };
         let (r, took) = run_stream(port, t).await;
         assert_eq!(r.len(), 2, "{r:?}"); // reply at 1500 ms comes after the idle stop (550+300)
@@ -546,6 +588,7 @@ mod tests {
             first_wait: ms(400),
             idle: ms(300),
             max: ms(5000),
+            min_gap: Duration::ZERO,
         };
         let (r, took) = run_stream(port, t).await;
         assert!(r.is_empty());
@@ -560,6 +603,7 @@ mod tests {
             first_wait: ms(1000),
             idle: ms(500),
             max: ms(700),
+            min_gap: Duration::ZERO,
         };
         let (r, took) = run_stream(port, t).await;
         assert!(!r.is_empty());

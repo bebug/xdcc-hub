@@ -161,6 +161,9 @@ pub struct SearchSettings {
     pub max_queued: usize,
     /// Results kept per search; further ones are dropped and the search is marked `truncated`.
     pub max_results: usize,
+    /// Minimum time between two search commands on the same server. Many channels ban for repeated
+    /// identical messages ("duplicate"); a search that comes too early waits. 0 = off.
+    pub min_gap_ms: u64,
 }
 
 impl Default for SearchSettings {
@@ -171,6 +174,7 @@ impl Default for SearchSettings {
             max_ms: 45_000,
             max_queued: 10,
             max_results: 500,
+            min_gap_ms: 8_000,
         }
     }
 }
