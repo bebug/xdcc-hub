@@ -142,6 +142,13 @@ pub fn classify(m: &Message) -> Option<Reply> {
             .unwrap_or(30);
         return Some(Reply::Wait(n.min(600)));
     }
+    // A greeting/hint that says how to register is not an answer to anything ("Your nickname is not
+    // registered. To register it, use: /msg NickServ REGISTER password email" on SceneP2P, sent
+    // when we connect): keep waiting for the real reply instead of calling it a failure.
+    const HINT: &[&str] = &["to register it", "to register your", "to register this"];
+    if HINT.iter().any(|w| text.contains(w)) {
+        return None;
+    }
     if ERR.iter().any(|w| text.contains(w)) {
         return Some(Reply::Err(m.params.last()?.clone()));
     }
@@ -614,6 +621,32 @@ mod tests {
             Some(Reply::Wait(30)),
             "no number: assume 30"
         );
+    }
+
+    #[tokio::test]
+    async fn a_register_hint_from_nickserv_is_not_a_failure() {
+        // real transcript of SceneP2P: this notice arrives right after the welcome
+        const HINT: &str = "Your nickname is not registered. To register it, use: /msg NickServ REGISTER password email";
+        let hint = HINT;
+        let n = |t: &str| {
+            classify(&Message::parse(&format!(":NickServ!services@S NOTICE me :{t}")).unwrap())
+        };
+        assert_eq!(n(hint), None);
+        // ... but the same words with a real refusal still fail
+        assert!(matches!(
+            n("Nick me isn't registered."),
+            Some(Reply::Err(_))
+        ));
+        // the hint first, then the real answer: registration succeeds
+        let (addr, _seen) = fake_net(&[HINT, "Nickname {nick} registered."], &[]).await;
+        let store = temp_store("hint");
+        let mut c = Client::connect(&addr, &["hubnick".to_string()])
+            .await
+            .unwrap();
+        let r = authenticate(&mut c, "net", &register_auth(), &store)
+            .await
+            .unwrap();
+        assert_eq!(r, AuthState::Registered);
     }
 
     #[tokio::test]
