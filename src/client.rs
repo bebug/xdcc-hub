@@ -96,6 +96,32 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
+    /// Needs the local testbed (ergo + bots): `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_testbed_join_and_search() {
+        let mut c = Client::connect("127.0.0.1:6667", &["hubtest1".into()])
+            .await
+            .unwrap();
+        c.join("#movies").await.unwrap();
+        c.send(&Message::new("PRIVMSG", &["#movies", "@find big"]))
+            .await
+            .unwrap();
+        let found = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(m) = c.next_message().await.unwrap() {
+                if m.command == "PRIVMSG"
+                    && m.params.last().is_some_and(|t| t.contains("xdcc send"))
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(found);
+    }
+
     /// Fake server: rejects first nick with 433, welcomes second, pings, expects PONG.
     #[tokio::test]
     async fn nick_fallback_and_ping() {
