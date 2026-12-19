@@ -101,6 +101,8 @@ pub async fn download(
         .await
         .context("DCC connect")?;
     let mut file = File::create(&part_path).await?;
+    // Removes the .part file if we bail out or the task is cancelled (dropped).
+    let mut guard = PartGuard(Some(part_path.clone()));
     let mut buf = vec![0u8; 64 * 1024];
     let mut received: u64 = 0;
     let _ = progress.send(Progress {
@@ -127,7 +129,19 @@ pub async fn download(
         bail!("incomplete transfer: {received} of {} bytes", offer.size);
     }
     tokio::fs::rename(&part_path, &final_path).await?;
+    guard.0 = None;
     Ok(final_path)
+}
+
+/// Deletes the partial file on drop unless disarmed (set to `None`).
+struct PartGuard(Option<PathBuf>);
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -214,6 +228,30 @@ mod tests {
                 .is_err()
         );
         assert!(!dir.join("x.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn aborted_download_removes_part_file() {
+        use tokio::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            s.write_all(&[1u8; 1000]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let dir = tmpdir("abort");
+        let (tx, mut rx) = watch::channel(Progress::default());
+        let d2 = dir.clone();
+        let h = tokio::spawn(async move { download(&offer(port, "a.bin", 5000), &d2, &tx).await });
+        while rx.borrow_and_update().received < 1000 {
+            rx.changed().await.unwrap();
+        }
+        assert!(dir.join("a.bin.part").exists());
+        h.abort();
+        let _ = h.await;
+        assert!(!dir.join("a.bin.part").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
