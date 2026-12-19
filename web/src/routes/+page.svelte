@@ -2,7 +2,8 @@
   import { onMount } from 'svelte';
   import { clientId, withClient } from '../lib/client.js';
   import { fly } from 'svelte/transition';
-  import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, chipKey, chipCounts, filterSort, sample, etaSeconds, formatEta, formatBytes, statusClass, textFilter, parseSearchEvent, applySearchEvent, pickSearch, failureText, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel } from '../lib/format.js';
+  import Player from '../lib/Player.svelte';
+  import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, isVideo, chipKey, chipCounts, filterSort, sample, etaSeconds, formatEta, formatBytes, statusClass, textFilter, parseSearchEvent, applySearchEvent, pickSearch, failureText, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel } from '../lib/format.js';
 
   let active = $state(new Set());
   let sort = $state('name');
@@ -91,8 +92,18 @@
       headers: { 'content-type': 'application/json', ...hdr() },
       body: JSON.stringify({ server: hit.server, bot: hit.bot, pack: hit.pack })
     });
-    if (!r.ok) error = await r.text();
-    else toast('Download started');
+    if (!r.ok) { error = await r.text(); return null; }
+    toast('Download started');
+    return (await r.json().catch(() => null))?.id ?? null;
+  }
+
+  // movie player popup: the id of the download being watched
+  let playing = $state(null);
+  const playingDownload = $derived(playing != null ? downloads[playing] : null);
+
+  async function stream(hit) {
+    const id = await download(hit);
+    if (id != null) playing = id;
   }
 
   const retry = (d) => download({ server: d.server, bot: d.bot, pack: d.pack });
@@ -248,6 +259,7 @@
             <td class="mono">#{hit.pack}</td><td><span class="tag">{hit.server}/{hit.channel}</span></td>
             <td>
               <button type="button" class="primary" onclick={() => download(hit)} aria-label={`Download ${hit.name}`}>Download</button>
+              {#if isVideo(hit.name)}<button type="button" class="play" onclick={() => stream(hit)} aria-label={`Stream ${hit.name}`} title="Download and watch right away">▶ Stream</button>{/if}
             </td>
           </tr>
         {/each}
@@ -274,6 +286,9 @@
           {/if}
           <span class="grow"></span>
           {#if d.status === 'done' && d.expired}<span class="expired" title="The file was removed by the server's cleanup job">File removed (expired)</span>{:else if d.status === 'done'}<a href={withClient(`/api/downloads/${d.id}/file`, cid)} download>Save file {d.id}</a>{/if}
+          {#if isVideo(d.name) && (d.status === 'running' || (d.status === 'done' && !d.expired))}
+            <button type="button" class="play" onclick={() => (playing = d.id)} aria-label={`Play ${d.id}`}>▶ Play</button>
+          {/if}
           {#if d.status === 'running' || d.status === 'queued'}
             <button type="button" onclick={() => cancel(d)} aria-label={`Cancel ${d.id}`} title="Cancel">✕</button>
           {/if}
@@ -287,6 +302,10 @@
         {#if d.error}<span class="err">{d.error}</span>{/if}
       </div>
     {/each}
+  {/if}
+
+  {#if playingDownload}
+    <Player download={playingDownload} {cid} onclose={() => (playing = null)} />
   {/if}
 
   <div class="toasts" role="status" aria-live="polite">
@@ -317,6 +336,7 @@
   .scroll table { margin-top: 0; }
   .filter input { min-width: 12rem; }
   tr.risky td { background: color-mix(in srgb, var(--err) 10%, transparent); }
+  .play { white-space: nowrap; }
   .warn-badge { display: inline-block; font-size: 0.75rem; font-weight: 600; color: var(--err); border: 1px solid var(--err); border-radius: 6px; padding: 0 0.4rem; margin-left: 0.4rem; white-space: nowrap; }
   .scan-ok { color: var(--ok); font-size: 0.8rem; }
   .expired { color: var(--muted); font-size: 0.85rem; }
@@ -403,8 +423,8 @@
     td:nth-child(1) { flex: 0 0 auto; }
     td.name { flex: 1 1 calc(100% - 2rem); font-weight: 600; }
     td:nth-child(3) { margin-left: 1.9rem; }
-    td:last-child { flex: 1 1 100%; margin-top: 0.3rem; }
-    td:last-child button { width: 100%; }
+    td:last-child { flex: 1 1 100%; margin-top: 0.3rem; display: flex; gap: 0.5rem; }
+    td:last-child button { flex: 1; }
     tbody tr:hover { background: var(--card); }
     tr.risky { border-color: var(--err); }
     tr.risky td { background: transparent; }

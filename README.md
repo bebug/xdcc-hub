@@ -55,6 +55,20 @@ Basic auth sends the password with every request in clear text: it keeps casual 
 home network, it does not protect against someone who can sniff the traffic (put TLS in front for that).
 Without `web_auth` and with a non-local `bind` the app logs a warning at start.
 
+### Watching movies while they download
+
+Video results (`mp4`, `m4v`, `webm`, `mkv`, `mov`, `ogv`) have a **▶ Stream** button next to Download. It starts the
+download and opens a player popup that begins as soon as the first 512 KiB have arrived. Running and finished
+downloads have a **▶ Play** button. `GET /api/downloads/{id}/stream` answers Range requests against the final size and
+follows the partial file as it grows, so a seek ahead of the download simply waits for the data. Closing the popup does
+not stop the download.
+
+Limits: the **browser** has to understand the file. Chrome/Edge play WebM and MP4 (H.264/AAC), often MKV with those
+codecs; Safari prefers MP4/MOV. HEVC/x265 and AC3/DTS audio usually play nowhere in a browser. The popup then says so
+and shows the stream address, which VLC or mpv open directly (also while the file is still downloading). MP4 files with
+the index at the end start only when most of the file is there. With `download.scan.enabled` the stream starts after
+the virus scan. The login (`web_auth`) applies as usual.
+
 ### Stopping
 
 Ctrl-C or `SIGTERM` (`systemctl stop`, `docker stop`) shuts the app down in order: no new requests, live

@@ -697,6 +697,6 @@ mod tests {
             c.download.allow_private_dcc,
             "the test bots offer DCC on 127.0.0.1"
         );
-        assert_eq!(c.servers[0].channels.len(), 10);
+        assert_eq!(c.servers[0].channels.len(), 11);
     }
 }

@@ -24,6 +24,7 @@ what it deliberately does not, and how to run it sensibly.
 | Executables disguised as media (`film.mp4.exe`) | File names with executable types or media-looking double extensions are flagged in the results (red) and the UI asks before downloading. `download.risky_files = "block"` refuses such offers outright. Files are never created executable (mode 0644). |
 | Browser-side tricks | Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a Content-Security-Policy that only allows the app's own scripts, styles and connections. File downloads are `application/octet-stream` attachments with an ASCII-safe `Content-Disposition` (plus RFC 5987 UTF-8 name). |
 | Known malware in a download | Optional ClamAV scan of every finished file (`download.scan.enabled`, off by default): infected files are deleted or quarantined and the download fails; clean files are marked. |
+| Streaming while downloading | `GET /api/downloads/{id}/stream` has the same login and owner checks as the file download, serves only video containers (415 otherwise), is `inline` with `nosniff`, and waits for the virus scan when `download.scan.enabled`. |
 | Stale files | The cleanup job deletes files in `download_dir` after `retention_secs` (default 1 hour). |
 
 ## Recommendations

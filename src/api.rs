@@ -46,6 +46,11 @@ pub struct DownloadInfo {
     pub received: u64,
     pub total: u64,
     pub file: Option<String>,
+    /// File name as saved (known once the bot's offer arrived).
+    pub name: Option<String>,
+    /// The partial file while the transfer runs; never sent to clients.
+    #[serde(skip_serializing)]
+    pub part: Option<String>,
     pub error: Option<String>,
     /// Last queue message of the bot while `status == queued`.
     pub note: Option<String>,
@@ -447,6 +452,8 @@ impl AppState {
             received: 0,
             total: 0,
             file: None,
+            name: None,
+            part: None,
             error: None,
             note: None,
             risky: None,
@@ -481,10 +488,16 @@ impl AppState {
             });
             st.aborts.lock().unwrap().insert(id, fetch.abort_handle());
             while rx.changed().await.is_ok() {
-                let p = *rx.borrow_and_update();
+                let p = rx.borrow_and_update().clone();
                 st.update(id, |d| {
                     d.received = p.received;
                     d.total = p.total;
+                    if let Some(part) = &p.part {
+                        d.part = Some(part.display().to_string());
+                        d.name = part
+                            .file_name()
+                            .map(|n| n.to_string_lossy().trim_end_matches(".part").to_string());
+                    }
                     if d.status == Status::Queued {
                         d.status = Status::Running; // the offer arrived, data flows
                         d.note = None;
@@ -542,6 +555,8 @@ impl AppState {
                         d.scan = scan_note;
                         d.status = Status::Done;
                         d.file = Some(path.display().to_string());
+                        d.part = None;
+                        d.name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                         if d.total > 0 {
                             d.received = d.total;
                         }
@@ -642,6 +657,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/downloads", get(list_downloads).post(create_download))
         .route("/api/downloads/{id}", get(get_download))
         .route("/api/downloads/{id}/file", get(download_file))
+        .route("/api/downloads/{id}/stream", get(download_stream))
         .route("/api/downloads/{id}/cancel", post(cancel_download))
         .route("/api/status", get(list_status))
         .route("/api/events", get(events))
@@ -972,6 +988,103 @@ async fn download_file(
     crate::files::serve_file(std::path::Path::new(&file), range).await
 }
 
+/// Play a movie while it is still downloading (or after it finished): `GET .../stream` answers
+/// Range requests like `/file`, but inline, with a video content type, and for a running transfer
+/// it follows the partial file as it grows. Only video files; not before the virus scan when that is on.
+async fn download_stream(
+    State(st): State<AppState>,
+    Path(id): Path<u64>,
+    Query(cq): Query<ClientQuery>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Ok(owner) = client_id(&headers, &cq) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if st.owned_by(id, &owner) != Some(true) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(info) = st.downloads.lock().unwrap().get(&id).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let range = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok());
+    let name = info.name.clone().or_else(|| {
+        info.file.as_ref().and_then(|f| {
+            std::path::Path::new(f)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+    });
+    let Some(ctype) = name.as_deref().and_then(crate::files::video_mime) else {
+        return if name.is_none() {
+            (StatusCode::CONFLICT, "the bot has not offered the file yet").into_response()
+        } else {
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, "not a video file").into_response()
+        };
+    };
+    match info.status {
+        Status::Done => match &info.file {
+            Some(f) => {
+                crate::files::serve_file_as(std::path::Path::new(f), range, Some(ctype)).await
+            }
+            None if info.expired => (StatusCode::GONE, "file removed by cleanup").into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        Status::Failed | Status::Cancelled => {
+            (StatusCode::GONE, "download stopped").into_response()
+        }
+        Status::Queued | Status::Scanning => {
+            (StatusCode::CONFLICT, "download not started yet").into_response()
+        }
+        Status::Running => {
+            if st.cfg.download.scan.enabled {
+                return (
+                    StatusCode::CONFLICT,
+                    "virus scan is on: playback starts after the scan",
+                )
+                    .into_response();
+            }
+            let (Some(part), true) = (info.part.clone(), info.total > 0) else {
+                return (StatusCode::CONFLICT, "size not known yet").into_response();
+            };
+            let me = st.clone();
+            let phase = move || match me.downloads.lock().unwrap().get(&id).map(|d| d.status) {
+                Some(Status::Running | Status::Queued) => crate::files::Phase::Growing,
+                Some(Status::Done | Status::Scanning) => crate::files::Phase::Complete,
+                _ => crate::files::Phase::Aborted,
+            };
+            let r = crate::files::serve_growing(
+                std::path::Path::new(&part),
+                info.total,
+                range,
+                ctype,
+                phase,
+            )
+            .await;
+            if r.status() == StatusCode::NOT_FOUND {
+                // finished (renamed) between the lookup and the open: serve the final file
+                let done_file = st
+                    .downloads
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .and_then(|d| d.file.clone());
+                if let Some(f) = done_file {
+                    return crate::files::serve_file_as(
+                        std::path::Path::new(&f),
+                        range,
+                        Some(ctype),
+                    )
+                    .await;
+                }
+            }
+            r
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,6 +1108,8 @@ mod tests {
             received: 0,
             total: 0,
             file,
+            name: None,
+            part: None,
             error: None,
             note: None,
             risky: None,
@@ -1061,6 +1176,8 @@ mod tests {
             received: 3,
             total: 3,
             file: Some(file.display().to_string()),
+            name: None,
+            part: None,
             error: None,
             note: None,
             risky: None,
@@ -1152,6 +1269,8 @@ mod tests {
             received: 0,
             total: 0,
             file: None,
+            name: None,
+            part: None,
             error: None,
             note: None,
             risky: None,
@@ -1311,6 +1430,162 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_endpoint_follows_the_state_of_the_download() {
+        let dir = std::env::temp_dir().join(format!("xh-stream-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("Movie.mp4.part");
+        std::fs::write(&part, b"0123456789").unwrap(); // 10 of 20 bytes written
+        let done = dir.join("Done.mkv");
+        std::fs::write(&done, b"abcdefghij").unwrap();
+        let st = empty_state();
+        let mk =
+            |id, status, name: Option<&str>, part: Option<String>, file: Option<String>, total| {
+                DownloadInfo {
+                    id,
+                    server: "s".into(),
+                    bot: "b".into(),
+                    pack: 1,
+                    status,
+                    received: 10,
+                    total,
+                    file,
+                    name: name.map(Into::into),
+                    part,
+                    error: None,
+                    note: None,
+                    risky: None,
+                    scan: None,
+                    expired: false,
+                    owner: "testclient1".into(),
+                }
+            };
+        {
+            let mut m = st.downloads.lock().unwrap();
+            m.insert(
+                1,
+                mk(
+                    1,
+                    Status::Running,
+                    Some("Movie.mp4"),
+                    Some(part.display().to_string()),
+                    None,
+                    20,
+                ),
+            );
+            m.insert(
+                2,
+                mk(
+                    2,
+                    Status::Done,
+                    Some("Done.mkv"),
+                    None,
+                    Some(done.display().to_string()),
+                    10,
+                ),
+            );
+            m.insert(
+                3,
+                mk(
+                    3,
+                    Status::Running,
+                    Some("tool.exe"),
+                    Some(part.display().to_string()),
+                    None,
+                    20,
+                ),
+            );
+            m.insert(4, mk(4, Status::Queued, None, None, None, 0));
+            m.insert(5, mk(5, Status::Running, Some("Movie.mp4"), None, None, 0)); // size not known
+            m.insert(6, mk(6, Status::Failed, Some("Movie.mp4"), None, None, 20));
+        }
+        let call = |id: u64, range: Option<&'static str>, client: &'static str| {
+            let app = router(st.clone());
+            async move {
+                let mut r = Request::get(format!("/api/downloads/{id}/stream"));
+                r = r.header("x-client-id", client);
+                if let Some(rg) = range {
+                    r = r.header("range", rg);
+                }
+                let r = app.oneshot(r.body(Body::empty()).unwrap()).await.unwrap();
+                (r.status(), r.headers().clone(), r.into_body())
+            }
+        };
+        // running, first 10 bytes are there: a range inside them is answered at once, with the FINAL size
+        let (s, h, b) = call(1, Some("bytes=2-5"), "testclient1").await;
+        assert_eq!(s, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(h["content-range"], "bytes 2-5/20");
+        assert_eq!(h["content-type"], "video/mp4");
+        assert_eq!(h["content-disposition"], "inline");
+        assert_eq!(&axum::body::to_bytes(b, 100).await.unwrap()[..], b"2345");
+        // finished: the final file, inline, with the container's type
+        let (s, h, b) = call(2, None, "testclient1").await;
+        assert_eq!(
+            (s, &h["content-type"]),
+            (
+                StatusCode::OK,
+                &axum::http::HeaderValue::from_static("video/x-matroska")
+            )
+        );
+        assert_eq!(
+            &axum::body::to_bytes(b, 100).await.unwrap()[..],
+            b"abcdefghij"
+        );
+        // not a movie, not offered yet, size unknown, stopped, someone else's download
+        assert_eq!(
+            call(3, None, "testclient1").await.0,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert_eq!(call(4, None, "testclient1").await.0, StatusCode::CONFLICT);
+        assert_eq!(call(5, None, "testclient1").await.0, StatusCode::CONFLICT);
+        assert_eq!(call(6, None, "testclient1").await.0, StatusCode::GONE);
+        assert_eq!(
+            call(1, None, "otherclient99").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(call(99, None, "testclient1").await.0, StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn stream_waits_for_the_virus_scan_when_scanning_is_on() {
+        let mut cfg = Config {
+            bind: None,
+            mdns: None,
+            web_auth: None,
+            download_dir: "d".into(),
+            servers: vec![],
+            search: Default::default(),
+            download: Default::default(),
+        };
+        cfg.download.scan.enabled = true;
+        let st = AppState::new(cfg);
+        st.downloads.lock().unwrap().insert(
+            1,
+            DownloadInfo {
+                id: 1,
+                server: "s".into(),
+                bot: "b".into(),
+                pack: 1,
+                status: Status::Running,
+                received: 10,
+                total: 20,
+                file: None,
+                name: Some("Movie.mp4".into()),
+                part: Some("/tmp/whatever.part".into()),
+                error: None,
+                note: None,
+                risky: None,
+                scan: None,
+                expired: false,
+                owner: "testclient1".into(),
+            },
+        );
+        let (s, body) = get_req(router(st), "/api/downloads/1/stream").await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert!(body.contains("virus scan"), "{body}");
+    }
+
+    #[tokio::test]
     async fn event_streams_end_when_the_app_shuts_down() {
         let st = empty_state();
         let r = router(st.clone())
@@ -1357,6 +1632,8 @@ mod tests {
             received,
             total: 100,
             file: None,
+            name: None,
+            part: None,
             error: None,
             note: None,
             risky: None,
@@ -1399,6 +1676,8 @@ mod tests {
             received: 0,
             total: 0,
             file: None,
+            name: None,
+            part: None,
             error: None,
             note: None,
             risky: None,
@@ -1454,6 +1733,8 @@ mod tests {
                 received: 6,
                 total: 6,
                 file: Some(p.display().to_string()),
+                name: None,
+                part: None,
                 error: None,
                 note: None,
                 risky: None,

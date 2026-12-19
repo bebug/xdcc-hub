@@ -29,7 +29,7 @@ describe('store', () => {
   });
 });
 
-import { parseSize, fileExt, typeIcon, chipCounts, filterSort } from './format.js';
+import { isVideo, parseSize, fileExt, typeIcon, chipCounts, filterSort } from './format.js';
 
 describe('result helpers', () => {
   const hits = [
@@ -202,5 +202,12 @@ describe('text filter', () => {
     let s = applySearchEvent({}, { id: 1, query: 'q', state: 'running', added: [], errors: [], truncated: true });
     s = applySearchEvent(s, { id: 1, query: 'q', state: 'done', added: [], errors: [] });
     expect(s[1].truncated).toBe(true);
+  });
+});
+
+describe('isVideo', () => {
+  it('knows the streamable containers', () => {
+    for (const n of ['a.mp4', 'Film.2020.1080p.MKV', 'x.webm', 'a b.m4v', 'a.mov', 'a.ogv']) expect(isVideo(n), n).toBe(true);
+    for (const n of ['a.exe', 'a.mkv.exe', 'song.mp3', 'a.avi', 'a.wmv', 'mkv', '', null, undefined]) expect(isVideo(n), String(n)).toBe(false);
   });
 });

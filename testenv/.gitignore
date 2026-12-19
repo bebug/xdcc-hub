@@ -2,3 +2,4 @@
 .logs/
 .clamd/
 *.log
+.media/

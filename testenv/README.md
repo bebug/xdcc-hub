@@ -34,6 +34,7 @@ python3 testenv/smoke.py    # sanity check: search + DCC download of 4,000,000 b
 | NoResumeBot | `#noresume` | same, but ignores `DCC RESUME` (`XDCC_NORESUME=1`) |
 | RiskyBot | `#risky` | executable-looking names (`.mp4.exe`, `.msi`) next to a harmless `.jpg` (security tests) |
 | EicarBot | `#eicar` | one file that is the harmless EICAR test virus, one clean file (virus scan tests, see `clamd.sh`) |
+| StreamBot | `#stream` | one real 30 s WebM (ffmpeg, `.media/stream.webm`) at 150 kB/s, for `web/e2e/stream.e2e.js` |
 | SlowBot | `#slow` | 4 MB at 200 kB/s (~20 s), for cancel tests |
 
 Bot environment variables: `XDCC_RATE` (bytes/s throttle, e.g. for cancel tests), `XDCC_REPLY=notice|private`

@@ -130,10 +130,12 @@ fn truncate_name(name: &str, max: usize) -> String {
 }
 
 /// Download progress snapshot (`total` is 0 if the sender didn't announce a size).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Progress {
     pub received: u64,
     pub total: u64,
+    /// The partial file while the transfer runs (for playback of a growing file).
+    pub part: Option<std::sync::Arc<PathBuf>>,
 }
 
 /// `DCC ACCEPT <file> <port> <position> [<token>]`: the bot agrees to resume.
@@ -514,9 +516,11 @@ async fn receive(
     // connection keeps it (see `keep_part`) so that the next attempt can resume.
     let mut guard = PartGuard(Some(part_path.clone()), limits.keep_parts.clone());
     let mut buf = vec![0u8; 64 * 1024];
+    let part_arc = std::sync::Arc::new(part_path.clone());
     let _ = progress.send(Progress {
         received,
         total: offer.size,
+        part: Some(part_arc.clone()),
     });
     while offer.size == 0 || received < offer.size {
         let n = match tokio::time::timeout(limits.idle_timeout, stream.read(&mut buf)).await {
@@ -550,6 +554,7 @@ async fn receive(
         let _ = progress.send(Progress {
             received,
             total: offer.size,
+            part: Some(part_arc.clone()),
         });
     }
     file.flush().await?;
@@ -677,7 +682,8 @@ mod tests {
             *rx.borrow(),
             Progress {
                 received: 200_000,
-                total: 200_000
+                total: 200_000,
+                part: rx.borrow().part.clone(),
             }
         );
         assert_eq!(srv.await.unwrap(), 200_000);

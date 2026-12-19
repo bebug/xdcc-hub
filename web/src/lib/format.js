@@ -46,6 +46,10 @@ export function fileExt(name) {
   return m ? m[1].toLowerCase() : '';
 }
 
+/** Containers a browser may be able to play (the server streams exactly these). */
+export const VIDEO_EXT = ['mp4', 'm4v', 'webm', 'mkv', 'mov', 'ogv'];
+export const isVideo = (name) => VIDEO_EXT.includes(fileExt(name));
+
 /** Type icon (emoji) based on the extension. */
 export function typeIcon(name) {
   const e = fileExt(name);

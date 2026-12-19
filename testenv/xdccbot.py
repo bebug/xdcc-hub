@@ -28,6 +28,7 @@ CATALOG = {
     "bulk": [(f"Bulk.Item.{i:03d}.bin", 100_000) for i in range(1, 81)],  # 80 hits for UI tests
     "risky": [("Free.Movie.2020.1080p.mp4.exe", 100_000), ("Setup.Tool.msi", 100_000), ("Holiday.Photo.jpg", 100_000)],  # S8 tests
     "eicar": [("Eicar.Test.File.txt", 68), ("Clean.Test.File.txt", 5000)],  # virus scan tests
+    "stream": [("Stream.Test.Movie.webm", 0)],  # a real, playable WebM (made with ffmpeg); use with XDCC_RATE=150000
     "slow": [("Slow.Test.File.bin", 4_000_000)],  # use with XDCC_RATE=200000 (~20 s): cancel tests
     "passive": [("Passive.Test.File.bin", 3_000_000)],
     "flaky": [("Flaky.Test.File.bin", 3_000_000)],  # with XDCC_DROP_AT: first transfer is cut, resume finishes it
@@ -36,6 +37,21 @@ CATALOG = {
     "music": [("Test.Artist-Demo.Album.2020.flac", 8_000_000), ("Big.Band-Live.Sessions.mp3", 4_000_000)],
 }
 files = CATALOG[next((k for k in CATALOG if k in CHAN), "movies")]
+
+# Playback tests need a real movie: 30 s WebM (VP8 + Vorbis, ~2 MB) generated once with ffmpeg.
+MEDIA = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".media", "stream.webm")
+if "stream" in CHAN:
+    if not os.path.exists(MEDIA):
+        import subprocess
+        os.makedirs(os.path.dirname(MEDIA), exist_ok=True)
+        try:
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=duration=30:size=640x360:rate=25",
+                            "-f", "lavfi", "-i", "sine=frequency=440:duration=30", "-c:v", "libvpx", "-b:v", "500k", "-g", "25",
+                            "-c:a", "libvorbis", "-shortest", MEDIA], check=True)
+        except Exception as e:
+            print("no test movie (needs ffmpeg with libvpx):", e)
+    size = os.path.getsize(MEDIA) if os.path.exists(MEDIA) else 0
+    files = [(n, size) for n, _ in files] if size else []
 
 
 def ip_int(ip):
@@ -77,6 +93,15 @@ def gen(seed, pos, n):
 
 def push_data(c, name, size, start=0):
     seed = hashlib.sha256(name.encode()).digest()
+    if name == "Stream.Test.Movie.webm":
+        data = open(MEDIA, "rb").read()
+        while start < len(data):
+            c.sendall(data[start:start + 32768]); start += 32768
+            time.sleep(32768 / RATE if RATE else 0.005)
+            c.settimeout(0.001)
+            try: c.recv(4096)
+            except Exception: pass
+        c.close(); return
     if name.startswith("Eicar"):
         c.sendall(EICAR[start:size]); time.sleep(0.2); c.close(); return
     sent = start
