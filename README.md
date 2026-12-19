@@ -41,7 +41,10 @@ authentication: do not expose it to the network unprotected.
 - `search`: `first_wait_ms`, `idle_ms`, `max_ms`, `max_queued` (live search timing and queue limit;
   the search after the `max_queued`-th is refused immediately with HTTP 429) and `max_results`
   (results kept per search, default 500; the UI shows a notice when the cap is hit).
-- `download`: `offer_wait_ms` (default 30 min, for bot queues), `passive_ip` and `passive_ports`
+- `download`: `retention_secs` (default 3600: a background job deletes files in `download_dir` that are
+  older than this; 0 = keep forever. Treat `download_dir` as an app-owned cache: it only removes regular,
+  non-hidden files directly in it, never sub-directories or symlinks; the UI shows "File removed (expired)"),
+  `offer_wait_ms` (default 30 min, for bot queues), `passive_ip` and `passive_ports`
   (for passive/reverse DCC: your public IPv4; forward the ports on your router).
 
 TLS to the IRC server: set `"tls": true` (usually port 6697). Certificates are verified against the

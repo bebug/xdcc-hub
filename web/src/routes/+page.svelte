@@ -266,7 +266,7 @@
             <span>ETA {formatEta(etaSeconds(d, speeds[d.id]))}</span>
           {/if}
           <span class="grow"></span>
-          {#if d.status === 'done'}<a href={withClient(`/api/downloads/${d.id}/file`, cid)} download>Save file {d.id}</a>{/if}
+          {#if d.status === 'done' && d.expired}<span class="expired" title="The file was removed by the server's cleanup job">File removed (expired)</span>{:else if d.status === 'done'}<a href={withClient(`/api/downloads/${d.id}/file`, cid)} download>Save file {d.id}</a>{/if}
           {#if d.status === 'running' || d.status === 'queued'}
             <button type="button" onclick={() => cancel(d)} aria-label={`Cancel ${d.id}`} title="Cancel">✕</button>
           {/if}
@@ -307,6 +307,7 @@
   .scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .scroll table { margin-top: 0; }
   .filter input { min-width: 12rem; }
+  .expired { color: var(--muted); font-size: 0.85rem; }
   .shown { color: var(--muted); font-size: 0.85rem; }
   .dl { margin: 0.5rem 0; padding: 0.6rem 0.9rem; background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: var(--radius); }
   .dl.ok { border-left-color: var(--ok); }

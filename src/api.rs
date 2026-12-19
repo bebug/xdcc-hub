@@ -47,6 +47,8 @@ pub struct DownloadInfo {
     pub error: Option<String>,
     /// Last queue message of the bot while `status == queued`.
     pub note: Option<String>,
+    /// The finished file was removed by the cleanup job (older than `download.retention_secs`).
+    pub expired: bool,
     /// Browser window (client id) that started the download; never sent to clients.
     #[serde(skip_serializing)]
     pub owner: String,
@@ -308,6 +310,57 @@ impl AppState {
         Ok(info)
     }
 
+    /// Start the background job that deletes old files (see `download.retention_secs`).
+    /// Must be called inside a tokio runtime.
+    pub fn spawn_cleanup(&self) {
+        let secs = self.cfg.download.retention_secs;
+        if secs == 0 {
+            tracing::info!("cleanup disabled (download.retention_secs = 0)");
+            return;
+        }
+        tracing::info!(dir = %self.cfg.download_dir, "cleanup: deleting files older than {secs} s");
+        let st = self.clone();
+        let every = Duration::from_secs((secs / 4).clamp(1, 60));
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            loop {
+                tick.tick().await;
+                st.cleanup_once(Duration::from_secs(secs));
+            }
+        });
+    }
+
+    /// One cleanup pass; returns the removed files.
+    pub fn cleanup_once(&self, max_age: Duration) -> Vec<std::path::PathBuf> {
+        let busy = self
+            .downloads
+            .lock()
+            .unwrap()
+            .values()
+            .any(|d| matches!(d.status, Status::Running | Status::Queued));
+        let dir = std::path::PathBuf::from(&self.cfg.download_dir);
+        let removed = crate::cleanup::sweep(&dir, max_age, std::time::SystemTime::now(), busy);
+        for p in &removed {
+            tracing::info!(file = %p.display(), "cleanup: removed");
+            let shown = p.display().to_string();
+            let ids: Vec<u64> = self
+                .downloads
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|d| d.file.as_deref() == Some(shown.as_str()))
+                .map(|d| d.id)
+                .collect();
+            for id in ids {
+                self.update(id, |d| {
+                    d.file = None;
+                    d.expired = true;
+                });
+            }
+        }
+        removed
+    }
+
     /// Mutate a download entry and broadcast the new state.
     fn update(&self, id: u64, f: impl FnOnce(&mut DownloadInfo)) {
         let mut map = self.downloads.lock().unwrap();
@@ -338,6 +391,7 @@ impl AppState {
             file: None,
             error: None,
             note: None,
+            expired: false,
             owner,
         };
         self.downloads.lock().unwrap().insert(id, info.clone());
@@ -732,7 +786,17 @@ async fn download_file(
         }
     };
     let Some(file) = file else {
-        return StatusCode::NOT_FOUND.into_response();
+        let expired = st
+            .downloads
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|d| d.expired);
+        return if expired {
+            (StatusCode::GONE, "file removed by cleanup").into_response()
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        };
     };
     let range = headers
         .get(axum::http::header::RANGE)
@@ -765,6 +829,7 @@ mod tests {
             file,
             error: None,
             note: None,
+            expired: false,
             owner: "testclient1".into(),
         };
         {
@@ -791,6 +856,98 @@ mod tests {
         assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
         let b = axum::body::to_bytes(r.into_body(), 100).await.unwrap();
         assert_eq!(b.as_ref(), b"def");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cleanup_removes_old_files_and_marks_downloads_expired() {
+        let dir = std::env::temp_dir().join(format!("xh-api-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, fresh) = (dir.join("old.bin"), dir.join("fresh.bin"));
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&fresh, b"new").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+        let st = AppState::new(Config {
+            download_dir: dir.display().to_string(),
+            servers: vec![],
+            search: Default::default(),
+            download: Default::default(),
+        });
+        let mk = |id, file: &std::path::Path| DownloadInfo {
+            id,
+            server: "s".into(),
+            bot: "b".into(),
+            pack: 1,
+            status: Status::Done,
+            received: 3,
+            total: 3,
+            file: Some(file.display().to_string()),
+            error: None,
+            note: None,
+            expired: false,
+            owner: "testclient1".into(),
+        };
+        {
+            let mut m = st.downloads.lock().unwrap();
+            m.insert(1, mk(1, &old));
+            m.insert(2, mk(2, &fresh));
+        }
+        let mut rx = st.events.subscribe();
+        let removed = st.cleanup_once(Duration::from_secs(3600));
+        assert_eq!(removed, vec![old.clone()]);
+        assert!(!old.exists() && fresh.exists());
+        {
+            let m = st.downloads.lock().unwrap();
+            assert!(m[&1].expired && m[&1].file.is_none() && m[&1].status == Status::Done);
+            assert!(!m[&2].expired && m[&2].file.is_some());
+        }
+        // the UI is told via the normal download event
+        let ev = rx.try_recv().unwrap();
+        assert!(ev.id == 1 && ev.expired);
+        // the removed file answers 410 Gone, the fresh one is still served
+        let (s, _) = get_req(router(st.clone()), "/api/downloads/1/file").await;
+        assert_eq!(s, StatusCode::GONE);
+        let (s, b) = get_req(router(st.clone()), "/api/downloads/2/file").await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "new"));
+        // the JSON exposes `expired`
+        let v = serde_json::to_value(&st.downloads.lock().unwrap()[&1]).unwrap();
+        assert_eq!(v["expired"], true);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn cleanup_job_runs_in_the_background_and_can_be_disabled() {
+        let dir = std::env::temp_dir().join(format!("xh-api-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.bin");
+        std::fs::write(&f, b"x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        let mut cfg = Config {
+            download_dir: dir.display().to_string(),
+            servers: vec![],
+            search: Default::default(),
+            download: Default::default(),
+        };
+        cfg.download.retention_secs = 0; // off: nothing happens
+        AppState::new(cfg.clone()).spawn_cleanup();
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(f.exists(), "retention_secs = 0 keeps files");
+        cfg.download.retention_secs = 10; // file is 60 s old -> gone at the first tick
+        AppState::new(cfg).spawn_cleanup();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!f.exists(), "background job removed the old file");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -870,6 +1027,7 @@ mod tests {
             file: None,
             error: None,
             note: None,
+            expired: false,
             owner: "testclient1".into(),
         };
         st.downloads.lock().unwrap().insert(1, mk(1, 10));
@@ -909,6 +1067,7 @@ mod tests {
             file: None,
             error: None,
             note: None,
+            expired: false,
             owner: "testclient1".into(),
         };
         {
@@ -961,6 +1120,7 @@ mod tests {
                 file: Some(p.display().to_string()),
                 error: None,
                 note: None,
+                expired: false,
                 owner: "windowAAAA".into(),
             },
         );

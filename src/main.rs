@@ -4,6 +4,7 @@ mod accounts;
 mod api;
 mod auth;
 mod backoff;
+mod cleanup;
 mod client;
 mod config;
 mod dcc;
@@ -30,7 +31,9 @@ async fn main() -> Result<()> {
 
     let cfg = config::Config::load(Path::new(&cfg_path))
         .with_context(|| format!("loading {cfg_path}"))?;
-    let app = api::router(api::AppState::new(cfg)).fallback(static_files::static_handler);
+    let state = api::AppState::new(cfg);
+    state.spawn_cleanup();
+    let app = api::router(state).fallback(static_files::static_handler);
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("binding {bind}"))?;

@@ -29,6 +29,9 @@ pub struct DownloadSettings {
     pub passive_ports: String,
     /// How long we wait for the bot to connect to us in a passive transfer.
     pub passive_accept_secs: u64,
+    /// Files in `download_dir` older than this many seconds are deleted (default 3600 = 1 hour,
+    /// 0 = keep forever). The directory is treated as a cache owned by the app.
+    pub retention_secs: u64,
 }
 
 impl DownloadSettings {
@@ -76,6 +79,7 @@ impl Default for DownloadSettings {
             passive_ip: None,
             passive_ports: "49152-49199".into(),
             passive_accept_secs: 120,
+            retention_secs: 3600,
         }
     }
 }

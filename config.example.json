@@ -68,6 +68,7 @@
     "offer_wait_ms": 1800000,
     "passive_ip": null,
     "passive_ports": "49152-49199",
-    "passive_accept_secs": 120
+    "passive_accept_secs": 120,
+    "retention_secs": 3600
   }
 }
