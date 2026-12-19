@@ -13,6 +13,24 @@ pub struct Config {
     pub servers: Vec<Server>,
     #[serde(default)]
     pub search: SearchSettings,
+    #[serde(default)]
+    pub download: DownloadSettings,
+}
+
+/// Download behaviour (optional in the JSON file).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct DownloadSettings {
+    /// How long to wait for the bot's DCC offer (bots often have long queues). Default 30 min.
+    pub offer_wait_ms: u64,
+}
+
+impl Default for DownloadSettings {
+    fn default() -> Self {
+        Self {
+            offer_wait_ms: 30 * 60 * 1000,
+        }
+    }
 }
 
 /// Timing and queue limits of live searches (all optional in the JSON file).
@@ -97,14 +115,11 @@ pub struct Search {
     /// Where the bot answers: `channel` (message in the channel), `notice` (NOTICE to our nick)
     /// or `private` (PRIVMSG or NOTICE to our nick).
     pub reply: String,
-    /// Keep only results whose name contains every query word. Protects against replies the
-    /// bots send to OTHER users' searches in the same channel. Default: on.
-    #[serde(default = "default_true")]
+    /// Keep only results whose name contains every query word (filters replies the bots send to
+    /// OTHER users' searches in the same channel). Default: OFF - better one superfluous hit
+    /// than a missing one. Turn on for busy channels.
+    #[serde(default)]
     pub match_query: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -136,6 +151,9 @@ impl Config {
         let t = &self.search;
         if t.first_wait_ms == 0 || t.idle_ms == 0 || t.max_ms == 0 || t.max_queued == 0 {
             return bad("search: first_wait_ms, idle_ms, max_ms and max_queued must be > 0".into());
+        }
+        if self.download.offer_wait_ms == 0 {
+            return bad("download.offer_wait_ms must be > 0".into());
         }
         if t.max_ms < t.first_wait_ms.min(t.idle_ms) {
             return bad("search: max_ms must not be smaller than first_wait_ms/idle_ms".into());

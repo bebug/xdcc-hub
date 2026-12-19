@@ -148,6 +148,7 @@ impl AppState {
         let accounts = Arc::new(Mutex::new(open_accounts()));
         let hub = Hub::start(&cfg.servers, &accounts);
         let status_events = broadcast::channel(256).0;
+        let offer_wait = Duration::from_millis(cfg.download.offer_wait_ms);
         for h in hub.handles() {
             // forward every status change of this server to the SSE stream
             let mut rx = h.watch_status();
@@ -162,7 +163,7 @@ impl AppState {
         Self {
             cfg: Arc::new(cfg),
             search_window: Duration::from_secs(4),
-            offer_wait: Duration::from_secs(30),
+            offer_wait,
             downloads: Arc::default(),
             next_id: Arc::new(AtomicU64::new(1)),
             aborts: Arc::default(),
@@ -740,6 +741,7 @@ mod tests {
             download_dir: "d".into(),
             servers: vec![],
             search: Default::default(),
+            download: Default::default(),
         })
     }
 

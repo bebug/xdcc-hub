@@ -310,7 +310,8 @@ mod tests {
                 }
             }
         });
-        let c = cfg(port, "me");
+        let mut c = cfg(port, "me");
+        c.servers[0].channels[0].search.match_query = true;
         let hub = Hub::start(&c.servers, &no_accounts());
         let r = search_server(
             hub.get("fake").unwrap(),
@@ -350,7 +351,8 @@ mod tests {
                 }
             }
         });
-        let c = cfg(port, "me");
+        let mut c = cfg(port, "me");
+        c.servers[0].channels[0].search.match_query = true;
         let hub = Hub::start(&c.servers, &no_accounts());
         let h = hub.get("fake").unwrap();
         let (a, b) = tokio::join!(
