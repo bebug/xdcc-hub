@@ -113,6 +113,7 @@ pub fn classify(m: &Message) -> Option<Reply> {
         "invalid",
         "already",
         "not registered",
+        "n't registered", // "Nick foo isn't registered." (Anope)
         "could not",
         "failed",
         "not allowed",
@@ -636,6 +637,63 @@ mod tests {
         assert_eq!(r, AuthState::Registered);
         assert!(seen.recv().await.unwrap().contains("REGISTER"));
         assert!(store.lock().unwrap().get("net").unwrap().registered);
+    }
+
+    #[tokio::test]
+    async fn anope_style_identify_without_account_works_and_the_account_form_is_an_error() {
+        // Anope on some networks answers "IDENTIFY <account> <password>" with "Nick x isn't registered."
+        // but accepts "IDENTIFY <password>". The wrong form must not count as success.
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let serve = || async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap().to_string();
+            tokio::spawn(async move {
+                let (s, _) = l.accept().await.unwrap();
+                let (r, mut w) = s.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.starts_with("USER ") {
+                        w.write_all(b":srv 001 hubnick :welcome\r\n:NickServ!NickServ@services NOTICE hubnick :This nickname is registered and protected.  If it is your\r\n").await.unwrap();
+                    } else if let Some(rest) = line.strip_prefix("PRIVMSG NickServ :IDENTIFY ") {
+                        let reply = if rest.split(' ').count() == 1 {
+                            "Password accepted - you are now recognized."
+                        } else {
+                            "Nick hubnick isn't registered."
+                        };
+                        w.write_all(
+                            format!(":NickServ!NickServ@services NOTICE hubnick :{reply}\r\n")
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+            });
+            addr
+        };
+        let store = temp_store("anope");
+        store.lock().unwrap().create("net", "hubnick").unwrap();
+        store.lock().unwrap().mark_registered("net").unwrap();
+        // default template (account + password): refused, with the server's words
+        let mut c = Client::connect(&serve().await, &["hubnick".to_string()])
+            .await
+            .unwrap();
+        let err = authenticate(&mut c, "net", &register_auth(), &store)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("isn't registered"), "{err:#}");
+        // configured without the account: identified
+        let auth = Auth {
+            identify_command: Some("PRIVMSG NickServ :IDENTIFY {password}".into()),
+            ..register_auth()
+        };
+        let mut c = Client::connect(&serve().await, &["hubnick".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            authenticate(&mut c, "net", &auth, &store).await.unwrap(),
+            AuthState::Identified
+        );
     }
 
     #[tokio::test]
