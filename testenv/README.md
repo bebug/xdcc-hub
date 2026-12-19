@@ -57,3 +57,18 @@ Logs: `testenv/.logs/`.
 needs the ClamAV packages and a signature database in `/var/lib/clamav`; no root, the system service need not
 run). Then `cargo test -- --ignored --test-threads=1` includes the live scan test and
 `npx playwright test e2e/scan.e2e.js` runs against it (the test skips itself when the socket is missing).
+
+## Use the test bed from another computer
+
+`testenv/testbed.lan.config.json` is a complete app config for this test bed (every setting spelled out):
+it listens on `0.0.0.0:8080`, announces `xdcc.local` via mDNS, has the login `xdcc` / `xdcc`, and the virus
+scan is off. Start the bed, then the app, on the machine that runs the test bed:
+
+```bash
+testenv/start-testbed.sh
+cargo run --release -- testenv/testbed.lan.config.json
+```
+
+On the other computer or the phone (same network) open `http://xdcc.local:8080` (or `http://<ip>:8080` if `.local`
+names do not resolve) and sign in with user `xdcc`, password `xdcc`. Downloads land in `target/testbed-downloads`.
+The login is a throw-away test credential: do not reuse this file for real networks.

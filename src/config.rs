@@ -671,4 +671,27 @@ mod tests {
         assert!(Config::parse(&mk(r#","mdns":{"name":"xdcc.local"}"#)).is_err());
         assert!(Config::parse(&mk(r#","mdns":{"name":"Has Space"}"#)).is_err());
     }
+
+    /// The ready-made test bed config for other machines must stay valid and complete.
+    #[test]
+    fn lan_testbed_config_parses_and_has_the_expected_settings() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testenv/testbed.lan.config.json"
+        );
+        let c = Config::load(std::path::Path::new(path)).unwrap();
+        assert_eq!(c.bind.as_deref(), Some("0.0.0.0:8080"));
+        assert_eq!(c.mdns.as_ref().unwrap().name, "xdcc");
+        let w = c.web_auth.as_ref().unwrap();
+        assert_eq!(
+            (w.user.as_str(), w.password.as_deref()),
+            ("xdcc", Some("xdcc"))
+        );
+        assert!(!c.download.scan.enabled, "no virus scan");
+        assert!(
+            c.download.allow_private_dcc,
+            "the test bots offer DCC on 127.0.0.1"
+        );
+        assert_eq!(c.servers[0].channels.len(), 10);
+    }
 }

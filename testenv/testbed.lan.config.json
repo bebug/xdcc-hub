@@ -1,0 +1,179 @@
+{
+  "download_dir": "./target/testbed-downloads",
+  "bind": "0.0.0.0:8080",
+  "mdns": {
+    "name": "xdcc"
+  },
+  "web_auth": {
+    "user": "xdcc",
+    "password": "xdcc"
+  },
+  "search": {
+    "first_wait_ms": 15000,
+    "idle_ms": 5000,
+    "max_ms": 45000,
+    "max_queued": 10,
+    "max_results": 500
+  },
+  "download": {
+    "offer_wait_ms": 1800000,
+    "passive_ip": "127.0.0.1",
+    "passive_ports": "47300-47310",
+    "passive_accept_secs": 120,
+    "retention_secs": 3600,
+    "allow_private_dcc": true,
+    "max_file_size_mb": 20480,
+    "dcc_connect_timeout_secs": 20,
+    "dcc_idle_timeout_secs": 60,
+    "max_parallel_downloads": 8,
+    "resume": true,
+    "resume_wait_secs": 10,
+    "risky_files": "warn",
+    "scan": {
+      "enabled": false,
+      "clamd": "/var/run/clamav/clamd.ctl",
+      "max_size_mb": 25,
+      "timeout_secs": 300,
+      "on_infected": "delete",
+      "on_error": "allow"
+    }
+  },
+  "servers": [
+    {
+      "id": "local",
+      "host": "127.0.0.1",
+      "port": 6667,
+      "tls": false,
+      "tls_verify": true,
+      "tls_ca_file": null,
+      "nick": "xdcctest",
+      "alt_nicks": [
+        "xdcctest_",
+        "xdcctest__"
+      ],
+      "auth": {
+        "method": "none",
+        "auto_register": false,
+        "register_command": null,
+        "email": null,
+        "identify_command": null,
+        "wait_for_identify_ms": null
+      },
+      "perform": [],
+      "join_delay_ms": 0,
+      "join_retry_secs": 60,
+      "channels": [
+        {
+          "name": "#movies",
+          "key": null,
+          "join_only": false,
+          "search": {
+            "command": "!s {query}",
+            "reply": "channel",
+            "match_query": false
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        },
+        {
+          "name": "#music",
+          "key": null,
+          "join_only": false,
+          "search": {
+            "command": "!s {query}",
+            "reply": "channel",
+            "match_query": false
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        },
+        {
+          "name": "#queue",
+          "key": null,
+          "join_only": false,
+          "search": {
+            "command": "!s {query}",
+            "reply": "channel",
+            "match_query": false
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        },
+        {
+          "name": "#passive",
+          "key": null,
+          "join_only": false,
+          "search": {
+            "command": "!s {query}",
+            "reply": "channel",
+            "match_query": false
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        },
+        {
+          "name": "#bulk",
+          "key": null,
+          "join_only": false,
+          "search": {
+            "command": "!s {query}",
+            "reply": "channel",
+            "match_query": false
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        },
+        {
+          "name": "#slow",
+          "key": null,
+          "join_only": false,
+          "search": {
+            "command": "!s {query}",
+            "reply": "channel",
+            "match_query": false
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        },
+        {
+          "name": "#flaky",
+          "key": null,
+          "join_only": false,
+          "search": {
+            "command": "!s {query}",
+            "reply": "channel",
+            "match_query": false
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        },
+        {
+          "name": "#noresume",
+          "key": null,
+          "join_only": false,
+          "search": {
+            "command": "!s {query}",
+            "reply": "channel",
+            "match_query": false
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        },
+        {
+          "name": "#risky",
+          "key": null,
+          "join_only": false,
+          "search": {
+            "command": "!s {query}",
+            "reply": "channel",
+            "match_query": false
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        },
+        {
+          "name": "#eicar",
+          "key": null,
+          "join_only": false,
+          "search": {
+            "command": "!s {query}",
+            "reply": "channel",
+            "match_query": false
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        }
+      ]
+    }
+  ]
+}
