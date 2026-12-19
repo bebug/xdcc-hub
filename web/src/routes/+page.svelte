@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte';
-  import { pct, parseDownloadEvent, applyEvent, newestFirst } from '$lib/format.js';
+  import { pct, parseDownloadEvent, applyEvent, newestFirst } from '../lib/format.js';
 
   let q = $state('');
   let results = $state([]);
