@@ -37,10 +37,11 @@ pub async fn search_server(
     while !pending.is_empty() {
         match timeout_at(join_deadline, c.next_message()).await {
             Ok(Ok(Some(m))) => {
-                if m.command == "JOIN" && m.nick() == Some(c.nick.as_str()) {
-                    if let Some(ch) = m.params.first() {
-                        pending.remove(&ch.to_lowercase());
-                    }
+                if m.command == "JOIN"
+                    && m.nick() == Some(c.nick.as_str())
+                    && let Some(ch) = m.params.first()
+                {
+                    pending.remove(&ch.to_lowercase());
                 }
             }
             Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
@@ -71,10 +72,9 @@ pub async fn search_server(
         if let Some((ch, p)) = parsers
             .iter()
             .find(|(ch, _)| ch.name.eq_ignore_ascii_case(target))
+            && let Some(r) = p.parse(&server.id, &ch.name, bot, text)
         {
-            if let Some(r) = p.parse(&server.id, &ch.name, bot, text) {
-                results.push(r);
-            }
+            results.push(r);
         }
     }
     Ok(dedupe(results))

@@ -3,6 +3,7 @@
 mod backoff;
 mod client;
 mod config;
+mod dcc;
 mod irc;
 mod livesearch;
 mod search;
