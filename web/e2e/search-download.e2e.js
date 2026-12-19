@@ -1,11 +1,11 @@
 import { test, expect } from '@playwright/test';
 
-test('Suche "big" -> Treffer aus #movies und #music -> Download -> Datei', async ({ page, request }) => {
+test('Search "big" -> results from #movies and #music -> download -> file', async ({ page, request }) => {
   await page.goto('/');
-  await page.getByRole('searchbox', { name: 'Suche' }).fill('big');
-  await page.getByRole('button', { name: 'Suchen' }).click();
+  await page.getByRole('searchbox', { name: 'Search' }).fill('big');
+  await page.getByRole('button', { name: 'Search' }).click();
 
-  const table = page.getByRole('table', { name: 'Suchergebnisse' });
+  const table = page.getByRole('table', { name: 'Search results' });
   await expect(table.getByRole('row', { name: /local\/#movies/ })).toBeVisible();
   await expect(table.getByRole('row', { name: /local\/#music/ })).toBeVisible();
 
@@ -15,7 +15,7 @@ test('Suche "big" -> Treffer aus #movies und #music -> Download -> Datei', async
   await expect(dl).toContainText('done', { timeout: 20_000 });
   await expect(dl.getByRole('progressbar')).toHaveAttribute('value', '100');
 
-  const link = dl.getByRole('link', { name: /laden/ });
+  const link = dl.getByRole('link', { name: /Save file/ });
   const res = await request.get(await link.getAttribute('href'));
   expect(res.ok()).toBeTruthy();
   const body = await res.body();

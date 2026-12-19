@@ -2,25 +2,25 @@ import { describe, it, expect } from 'vitest';
 import { parseSearchEvent, applySearchEvent, pickSearch, failureText, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel, pct, formatBytes, parseDownloadEvent, applyEvent, newestFirst } from './format.js';
 
 describe('pct', () => {
-  it('berechnet Prozent', () => expect(pct({ received: 1, total: 4 })).toBe(25));
-  it('0 bei unbekannter Grösse', () => expect(pct({ received: 5, total: 0 })).toBe(0));
-  it('begrenzt auf 100', () => expect(pct({ received: 9, total: 3 })).toBe(100));
+  it('computes percent', () => expect(pct({ received: 1, total: 4 })).toBe(25));
+  it('0 for unknown size', () => expect(pct({ received: 5, total: 0 })).toBe(0));
+  it('clamped to 100', () => expect(pct({ received: 9, total: 3 })).toBe(100));
 });
 
 describe('formatBytes', () => {
   it('Bytes', () => expect(formatBytes(512)).toBe('512 B'));
   it('MiB', () => expect(formatBytes(4 * 1024 * 1024)).toBe('4.0 MiB'));
-  it('ungültig', () => expect(formatBytes(-1)).toBe('–'));
+  it('invalid', () => expect(formatBytes(-1)).toBe('–'));
 });
 
-describe('SSE-Events', () => {
-  it('parst gültiges Event', () => expect(parseDownloadEvent('{"id":3}')).toEqual({ id: 3 }));
-  it('null bei kaputtem JSON', () => expect(parseDownloadEvent('{x')).toBeNull());
-  it('null ohne id', () => expect(parseDownloadEvent('{"a":1}')).toBeNull());
+describe('SSE events', () => {
+  it('parses a valid event', () => expect(parseDownloadEvent('{"id":3}')).toEqual({ id: 3 }));
+  it('null for broken JSON', () => expect(parseDownloadEvent('{x')).toBeNull());
+  it('null without id', () => expect(parseDownloadEvent('{"a":1}')).toBeNull());
 });
 
-describe('Store', () => {
-  it('ersetzt per id und sortiert neueste zuerst', () => {
+describe('store', () => {
+  it('replaces by id and sorts newest first', () => {
     let s = applyEvent({}, { id: 1, status: 'queued' });
     s = applyEvent(s, { id: 2, status: 'queued' });
     s = applyEvent(s, { id: 1, status: 'done' });
@@ -31,7 +31,7 @@ describe('Store', () => {
 
 import { parseSize, fileExt, typeIcon, chipCounts, filterSort } from './format.js';
 
-describe('Treffer-Helfer', () => {
+describe('result helpers', () => {
   const hits = [
     { server: 'a', channel: '#x', name: 'B.mkv', size: '1.0GB' },
     { server: 'a', channel: '#y', name: 'A.mp3', size: '4.0MB' },
@@ -67,7 +67,7 @@ describe('Speed/ETA', () => {
     expect(a.speed).toBe(0);
     const b = sample(a, 1000, 2000);
     expect(b.speed).toBe(1000);
-    expect(sample(b, 500, 3000).speed).toBe(0); // Reset
+    expect(sample(b, 500, 3000).speed).toBe(0); // reset
   });
   it('eta', () => {
     expect(etaSeconds({ total: 3000, received: 1000 }, 1000)).toBe(2);
@@ -85,7 +85,7 @@ describe('Speed/ETA', () => {
   });
 });
 
-describe('Verbindungsstatus', () => {
+describe('connection status', () => {
   const ch = (name, state, error = null) => ({ name, state, error });
   const srv = (state, channels, extra = {}) => ({ id: 'local', state, error: null, channels, reconnects: 0, ...extra });
 
@@ -96,7 +96,7 @@ describe('Verbindungsstatus', () => {
     expect(parseStatusEvent('kaputt')).toBeNull();
   });
 
-  it('applyStatus ersetzt pro Server, ohne zu mutieren', () => {
+  it('applyStatus replaces per server without mutating', () => {
     const a = applyStatus({}, srv('connecting', []));
     const b = applyStatus(a, srv('connected', []));
     expect(a.local.state).toBe('connecting');
@@ -107,11 +107,11 @@ describe('Verbindungsstatus', () => {
     expect(channelLevel(ch('#a', 'joined'))).toBe('ok');
     expect(channelLevel(ch('#a', 'pending'))).toBe('warn');
     expect(channelLevel(ch('#a', 'failed'))).toBe('err');
-    expect(channelText(ch('#a', 'joined'))).toBe('verbunden');
-    expect(channelText(ch('#a', 'failed', '474: Cannot join (+b)'))).toBe('Fehler: 474: Cannot join (+b)');
+    expect(channelText(ch('#a', 'joined'))).toBe('joined');
+    expect(channelText(ch('#a', 'failed', '474: Cannot join (+b)'))).toBe('error: 474: Cannot join (+b)');
   });
 
-  it('serverLevel: schlechtester Zustand gewinnt', () => {
+  it('serverLevel: the worst state wins', () => {
     expect(serverLevel(srv('connected', [ch('#a', 'joined'), ch('#b', 'joined')]))).toBe('ok');
     expect(serverLevel(srv('connected', [ch('#a', 'joined'), ch('#b', 'pending')]))).toBe('warn');
     expect(serverLevel(srv('connected', [ch('#a', 'joined'), ch('#b', 'failed', 'x')]))).toBe('err');
@@ -119,10 +119,10 @@ describe('Verbindungsstatus', () => {
     expect(serverLevel(srv('disconnected', [ch('#a', 'failed')]))).toBe('err');
   });
 
-  it('serverText mit Fehler und Reconnects', () => {
-    expect(serverText(srv('connected', []))).toBe('verbunden');
-    expect(serverText(srv('disconnected', [], { error: 'connection refused' }))).toBe('getrennt: connection refused');
-    expect(serverText(srv('connected', [], { reconnects: 2 }))).toBe('verbunden (2 Wiederholungen)');
+  it('serverText with error and reconnects', () => {
+    expect(serverText(srv('connected', []))).toBe('connected');
+    expect(serverText(srv('disconnected', [], { error: 'connection refused' }))).toBe('disconnected: connection refused');
+    expect(serverText(srv('connected', [], { reconnects: 2 }))).toBe('connected (2 retries)');
   });
 
   it('overallLevel', () => {
@@ -134,7 +134,7 @@ describe('Verbindungsstatus', () => {
   });
 });
 
-describe('Live-Suche', () => {
+describe('live search', () => {
   const hit = (n, bot = 'Bot') => ({ server: 'local', channel: '#a', bot, pack: n, size: '1MB', name: `f${n}.mkv` });
   const ev = (id, state, added = [], errors = []) => ({ id, query: 'q', state, added, errors });
 
@@ -145,7 +145,7 @@ describe('Live-Suche', () => {
     expect(parseSearchEvent('x')).toBeNull();
   });
 
-  it('Treffer kommen nach und nach, ohne Duplikate', () => {
+  it('results arrive one by one, without duplicates', () => {
     let s = applySearchEvent({}, ev(1, 'running'));
     expect(s[1].results).toEqual([]);
     s = applySearchEvent(s, ev(1, 'running', [hit(1)]));
@@ -157,18 +157,18 @@ describe('Live-Suche', () => {
     expect(s[1].results).toHaveLength(2);
   });
 
-  it('gleiche Pack-Nummer von anderem Bot ist ein eigener Treffer', () => {
+  it('same pack number from another bot is a separate result', () => {
     const s = applySearchEvent(applySearchEvent({}, ev(1, 'running', [hit(1, 'A')])), ev(1, 'running', [hit(1, 'B')]));
     expect(s[1].results).toHaveLength(2);
   });
 
-  it('Snapshot-Event (alle Treffer auf einmal) und Fehler werden übernommen', () => {
+  it('snapshot event (all results at once) and errors are taken over', () => {
     const s = applySearchEvent({}, ev(3, 'done', [hit(1), hit(2)], [{ server: 'offline', error: 'not connected' }]));
     expect(s[3].results).toHaveLength(2);
     expect(failureText(s[3].errors[0])).toBe('offline: not connected');
   });
 
-  it('mehrere Suchen getrennt, pickSearch nimmt gewählte oder neueste', () => {
+  it('several searches kept apart, pickSearch takes the selected or the newest', () => {
     let s = applySearchEvent({}, ev(1, 'done', [hit(1)]));
     s = applySearchEvent(s, ev(2, 'running'));
     expect(pickSearch(s, 1).id).toBe(1);

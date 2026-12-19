@@ -43,7 +43,7 @@
         body: JSON.stringify({ q: q.trim() })
       });
       if (r.status === 429) {
-        error = 'Die Suchwarteschlange ist voll – bitte gleich nochmal versuchen.';
+        error = 'The search queue is full – please try again in a moment.';
         return;
       }
       if (!r.ok) throw new Error(await r.text());
@@ -75,9 +75,9 @@
     const s = sample(samples[d.id], d.received, Date.now());
     samples[d.id] = s;
     speeds = { ...speeds, [d.id]: d.status === 'running' ? s.speed : 0 };
-    if (d.status === 'done' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} fertig`); }
-    if (d.status === 'failed' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} fehlgeschlagen`, 'err'); }
-    if (d.status === 'cancelled' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} abgebrochen`); }
+    if (d.status === 'done' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} finished`); }
+    if (d.status === 'failed' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} failed`, 'err'); }
+    if (d.status === 'cancelled' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} cancelled`); }
   }
 
   async function download(hit) {
@@ -87,7 +87,7 @@
       body: JSON.stringify({ server: hit.server, bot: hit.bot, pack: hit.pack })
     });
     if (!r.ok) error = await r.text();
-    else toast('Download gestartet');
+    else toast('Download started');
   }
 
   const retry = (d) => download({ server: d.server, bot: d.bot, pack: d.pack });
@@ -146,15 +146,15 @@
   <div class="bar">
     <h1><span class="logo" aria-hidden="true">▾</span> xdcc-hub</h1>
     <form role="search" onsubmit={search}>
-      <label for="q" class="sr">Suche</label>
-      <input id="q" type="search" bind:value={q} bind:this={qEl} placeholder="Suche…  ( / )" />
-      <button type="submit" class="primary" disabled={searching}>{searching ? 'suche…' : 'Suchen'}</button>
+      <label for="q" class="sr">Search</label>
+      <input id="q" type="search" bind:value={q} bind:this={qEl} placeholder="Search…  ( / )" />
+      <button type="submit" class="primary" disabled={searching}>{searching ? 'searching…' : 'Search'}</button>
     </form>
-    <button type="button" class="icon" onclick={toggleTheme} aria-label="Farbschema wechseln" title="Farbschema wechseln">◐</button>
+    <button type="button" class="icon" onclick={toggleTheme} aria-label="Switch color scheme" title="Switch color scheme">◐</button>
   </div>
-  <section class="conn" aria-label="Verbindungen" data-level={conn}>
+  <section class="conn" aria-label="Connections" data-level={conn}>
     {#if !Object.keys(servers).length}
-      <p class="muted">Verbindungsstatus wird geladen…</p>
+      <p class="muted">Loading connection status…</p>
     {/if}
     <ul class="servers">
       {#each Object.values(servers) as s (s.id)}
@@ -181,10 +181,10 @@
 
   {#if current}
     <p class="progress" role="status" aria-live="polite">
-      {#if searching}Suche läuft… {results.length} Treffer{:else}Suche beendet: {results.length} Treffer{/if}
+      {#if searching}Search running… {results.length} results{:else}Search finished: {results.length} results{/if}
     </p>
     {#if current.errors?.length}
-      <ul class="notices" aria-label="Server ohne Ergebnis">
+      <ul class="notices" aria-label="Servers without results">
         {#each current.errors as f (f.server)}<li>{failureText(f)}</li>{/each}
       </ul>
     {/if}
@@ -193,7 +193,7 @@
   {#if searching && !results.length}
     <div class="skeleton" aria-hidden="true"><i></i><i></i><i></i></div>
   {:else if searched && !results.length}
-    <p class="empty">Keine Treffer für «{lastQuery}».</p>
+    <p class="empty">No results for «{lastQuery}».</p>
   {:else if results.length}
     <div class="toolbar">
       <div class="chips" role="group" aria-label="Filter">
@@ -203,19 +203,19 @@
           </button>
         {/each}
       </div>
-      <label class="sort">Sortierung
+      <label class="sort">Sort by
         <select bind:value={sort}>
           <option value="name">Name</option>
-          <option value="size">Grösse</option>
+          <option value="size">Size</option>
         </select>
       </label>
     </div>
     <table>
-      <caption>Suchergebnisse</caption>
+      <caption>Search results</caption>
       <thead>
         <tr>
-          <th scope="col"><span class="sr">Typ</span></th><th scope="col">Name</th><th scope="col">Grösse</th><th scope="col">Bot</th>
-          <th scope="col">Pack</th><th scope="col">Channel</th><th scope="col">Aktion</th>
+          <th scope="col"><span class="sr">Type</span></th><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Bot</th>
+          <th scope="col">Pack</th><th scope="col">Channel</th><th scope="col">Action</th>
         </tr>
       </thead>
       <tbody>
@@ -242,7 +242,7 @@
           <span class="dl-title">#{d.id} {d.bot} pack {d.pack}</span>
           <span class="status">{d.status}</span>
         </div>
-        <progress max="100" value={pct(d)} aria-label={`Fortschritt Download ${d.id}`}></progress>
+        <progress max="100" value={pct(d)} aria-label={`Progress of download ${d.id}`}></progress>
         <div class="dl-meta">
           <span>{pct(d)}%</span>
           <span>{formatBytes(d.received)}{d.total > 0 ? ` / ${formatBytes(d.total)}` : ''}</span>
@@ -251,12 +251,12 @@
             <span>ETA {formatEta(etaSeconds(d, speeds[d.id]))}</span>
           {/if}
           <span class="grow"></span>
-          {#if d.status === 'done'}<a href={withClient(`/api/downloads/${d.id}/file`, cid)} download>Datei {d.id} laden</a>{/if}
+          {#if d.status === 'done'}<a href={withClient(`/api/downloads/${d.id}/file`, cid)} download>Save file {d.id}</a>{/if}
           {#if d.status === 'running' || d.status === 'queued'}
-            <button type="button" onclick={() => cancel(d)} aria-label={`Abbrechen ${d.id}`} title="Abbrechen">✕</button>
+            <button type="button" onclick={() => cancel(d)} aria-label={`Cancel ${d.id}`} title="Cancel">✕</button>
           {/if}
           {#if d.status === 'failed' || d.status === 'cancelled'}
-            <button type="button" onclick={() => retry(d)} aria-label={`Wiederholen ${d.id}`} title="Wiederholen">↻</button>
+            <button type="button" onclick={() => retry(d)} aria-label={`Retry ${d.id}`} title="Retry">↻</button>
           {/if}
         </div>
         {#if d.status === 'queued' && d.note}<span class="note">Bot: {d.note}</span>{/if}

@@ -1,10 +1,10 @@
-/** Fortschritt in Prozent (0 wenn Gesamtgrösse unbekannt), auf 0..100 begrenzt. */
+/** Progress in percent (0 if the total size is unknown), clamped to 0..100. */
 export function pct(d) {
   if (!d || !(d.total > 0)) return 0;
   return Math.min(100, Math.max(0, Math.round((d.received / d.total) * 100)));
 }
 
-/** Bytes menschenlesbar (binär: KiB/MiB/GiB). */
+/** Human-readable bytes (binary: KiB/MiB/GiB). */
 export function formatBytes(n) {
   if (!Number.isFinite(n) || n < 0) return '–';
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
@@ -16,7 +16,7 @@ export function formatBytes(n) {
   return `${i === 0 ? n : n.toFixed(1)} ${units[i]}`;
 }
 
-/** Parst die Daten eines SSE-`download`-Events; null bei kaputtem JSON / fehlender id. */
+/** Parses the data of an SSE `download` event; null for broken JSON / missing id. */
 export function parseDownloadEvent(data) {
   try {
     const d = JSON.parse(data);
@@ -26,7 +26,7 @@ export function parseDownloadEvent(data) {
   }
 }
 
-/** Download-Store: id -> Download, neueste zuerst auslesbar. */
+/** Download store: id -> download, readable newest first. */
 export function applyEvent(store, d) {
   return { ...store, [d.id]: d };
 }
@@ -40,13 +40,13 @@ export function parseSize(s) {
   return parseFloat(m[1]) * mult;
 }
 
-/** Dateiendung in Kleinbuchstaben ('' wenn keine). */
+/** File extension in lower case ('' if none). */
 export function fileExt(name) {
   const m = /\.([A-Za-z0-9]{1,5})$/.exec(name ?? '');
   return m ? m[1].toLowerCase() : '';
 }
 
-/** Typ-Icon (Emoji) anhand der Endung. */
+/** Type icon (emoji) based on the extension. */
 export function typeIcon(name) {
   const e = fileExt(name);
   if (['mkv', 'mp4', 'avi', 'mov', 'wmv'].includes(e)) return '🎬';
@@ -55,17 +55,17 @@ export function typeIcon(name) {
   return '📄';
 }
 
-/** Chip-Schlüssel eines Treffers: "server/channel". */
+/** Chip key of a result: "server/channel". */
 export const chipKey = (h) => `${h.server}/${h.channel}`;
 
-/** Trefferzahl pro Chip, stabil nach Schlüssel sortiert. */
+/** Result count per chip, sorted stably by key. */
 export function chipCounts(results) {
   const m = new Map();
   for (const h of results) m.set(chipKey(h), (m.get(chipKey(h)) ?? 0) + 1);
   return [...m].map(([key, count]) => ({ key, count })).sort((a, b) => a.key.localeCompare(b.key));
 }
 
-/** Filtert nach aktiven Chips (leeres Set = alle) und sortiert nach 'name' | 'size' (gross zuerst). */
+/** Filters by active chips (empty set = all) and sorts by 'name' | 'size' (largest first). */
 export function filterSort(results, active, sort) {
   const list = active && active.size ? results.filter((h) => active.has(chipKey(h))) : [...results];
   if (sort === 'size') {
@@ -76,8 +76,8 @@ export function filterSort(results, active, sort) {
 }
 
 /**
- * Geschwindigkeit (B/s, exponentiell geglättet) aus zwei Fortschritts-Samples.
- * prev: {t, received, speed} | undefined; gibt neues Sample zurück.
+ * Speed (B/s, exponentially smoothed) from two progress samples.
+ * prev: {t, received, speed} | undefined; returns the new sample.
  */
 export function sample(prev, received, now) {
   if (!prev || now <= prev.t || received < prev.received) return { t: now, received, speed: 0 };
@@ -108,7 +108,7 @@ export function statusClass(status) {
   return 'run';
 }
 
-/** Parst die Daten eines SSE-`status`-Events (ServerStatus); null bei kaputtem JSON / fehlender id. */
+/** Parses the data of an SSE `status` event (ServerStatus); null for broken JSON / missing id. */
 export function parseStatusEvent(data) {
   try {
     const s = JSON.parse(data);
@@ -118,23 +118,23 @@ export function parseStatusEvent(data) {
   }
 }
 
-/** Status-Store: server-id -> ServerStatus (immutabel). */
+/** Status store: server id -> ServerStatus (immutable). */
 export function applyStatus(store, s) {
   return { ...store, [s.id]: s };
 }
 
-/** Ampel eines Channels: ok (joined), warn (pending), err (failed). */
+/** Traffic light of a channel: ok (joined), warn (pending), err (failed). */
 export function channelLevel(c) {
   return c.state === 'joined' ? 'ok' : c.state === 'pending' ? 'warn' : 'err';
 }
 
-/** Ampel + Text für einen Channel; bei Fehlern mit dem Grund. */
+/** Text for a channel; with the reason when it failed. */
 export function channelText(c) {
-  const label = { joined: 'verbunden', pending: 'tritt bei…', failed: 'Fehler' }[c.state] ?? c.state;
+  const label = { joined: 'joined', pending: 'joining…', failed: 'error' }[c.state] ?? c.state;
   return c.error && c.state === 'failed' ? `${label}: ${c.error}` : label;
 }
 
-/** Ampel eines Servers: err wenn getrennt, warn beim Verbinden/Beitreten, err bei fehlgeschlagenen Channels. */
+/** Traffic light of a server: err if disconnected, warn while connecting/joining, err if a channel failed. */
 export function serverLevel(s) {
   if (s.state === 'disconnected') return 'err';
   if (s.state === 'connecting') return 'warn';
@@ -143,15 +143,15 @@ export function serverLevel(s) {
   return levels.includes('warn') ? 'warn' : 'ok';
 }
 
-/** Text für den Server: Zustand, ggf. Fehler und Anzahl Reconnects. */
+/** Text for the server: state, plus error and reconnect count if any. */
 export function serverText(s) {
-  const base = { connecting: 'verbindet…', connected: 'verbunden', disconnected: 'getrennt' }[s.state] ?? s.state;
+  const base = { connecting: 'connecting…', connected: 'connected', disconnected: 'disconnected' }[s.state] ?? s.state;
   const err = s.error && s.state === 'disconnected' ? `: ${s.error}` : '';
-  const rc = s.reconnects > 0 ? ` (${s.reconnects} Wiederholungen)` : '';
+  const rc = s.reconnects > 0 ? ` (${s.reconnects} retries)` : '';
   return base + err + rc;
 }
 
-/** Schlechteste Ampel über alle Server ('err' > 'warn' > 'ok'); 'warn' solange noch nichts bekannt ist. */
+/** Worst traffic light over all servers ('err' > 'warn' > 'ok'); 'warn' while nothing is known yet. */
 export function overallLevel(store) {
   const all = Object.values(store);
   if (!all.length) return 'warn';
@@ -159,7 +159,7 @@ export function overallLevel(store) {
   return lv.includes('err') ? 'err' : lv.includes('warn') ? 'warn' : 'ok';
 }
 
-/** Parst die Daten eines SSE-`search`-Events; null bei kaputtem JSON / fehlender id. */
+/** Parses the data of an SSE `search` event; null for broken JSON / missing id. */
 export function parseSearchEvent(data) {
   try {
     const e = JSON.parse(data);
@@ -172,8 +172,8 @@ export function parseSearchEvent(data) {
 const hitKey = (r) => `${r.server}\u0000${r.bot}\u0000${r.pack}`;
 
 /**
- * Such-Store: id -> { id, query, state, results, errors }. Ein Event hängt `added` an
- * (ohne Duplikate gleicher Server/Bot/Pack) und übernimmt Status und Fehler. Immutabel.
+ * Search store: id -> { id, query, state, results, errors }. An event appends `added`
+ * (no duplicates of the same server/bot/pack) and takes over state and errors. Immutable.
  */
 export function applySearchEvent(store, ev) {
   const cur = store[ev.id] ?? { id: ev.id, query: ev.query, state: 'running', results: [], errors: [] };
@@ -190,14 +190,14 @@ export function applySearchEvent(store, ev) {
   };
 }
 
-/** Die anzuzeigende Suche: die gewählte id, sonst die neueste bekannte. */
+/** The search to show: the selected id, otherwise the newest known one. */
 export function pickSearch(store, currentId) {
   if (currentId != null && store[currentId]) return store[currentId];
   const ids = Object.keys(store).map(Number);
   return ids.length ? store[Math.max(...ids)] : null;
 }
 
-/** Text für ein fehlgeschlagenes Server-Ergebnis der Suche. */
+/** Text for a server that could not be searched. */
 export function failureText(f) {
   return `${f.server}: ${f.error}`;
 }

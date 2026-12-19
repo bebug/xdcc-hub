@@ -1,7 +1,7 @@
 # Tests (web/)
 
-- **Vitest** (`npm test`): schnelle Unit-Tests der reinen Logik in `src/lib/` (`*.test.js`): Prozent, Bytes-Format, SSE-Event-Parsing, Download-Store. Kein Browser, kein Server.
-- **Playwright** (`npm run test:e2e`): End-to-End im echten Chromium (headless). `playwright.config.js` startet den Rust-Server selbst (`cargo run --release`, Port 8098, Config `e2e/testbed.config.json`). Voraussetzung: lokales IRC-Testbed auf 127.0.0.1:6667 läuft, und `npm run build` wurde ausgeführt (UI wird ins Binary eingebettet).
-  - Dateien: `e2e/*.e2e.js` (Endung `.e2e.js`, damit Vitest sie nicht aufnimmt).
-  - Locators: `getByRole` mit Name (z.B. `getByRole('button', {name: 'Suchen'})`), Zeilen per `getByRole('row', {name})`. Kein `sleep`; `expect(...).toBeVisible()` / `toContainText()` warten automatisch (Auto-Waiting).
-- Einmalig: `npx playwright install chromium`.
+- **Vitest** (`npm test`): fast unit tests of the pure logic in `src/lib/` (`*.test.js`): percent, byte formatting, SSE event parsing, download/search/status stores, client id. No browser, no server.
+- **Playwright** (`npm run test:e2e`): end-to-end in a real Chromium (headless). `playwright.config.js` starts the Rust server itself (`cargo run --release`, port 8098, config `e2e/testbed.config.json`). Prerequisites: the local IRC testbed is running on 127.0.0.1:6667 (Ergo plus the test bots MovieBot `#movies`, MusicBot `#music`, QueueBot `#queue`, PassiveBot `#passive`, see `PROJECT.md`), and `npm run build` has been run (the UI is embedded into the binary).
+  - Files: `e2e/*.e2e.js` (the `.e2e.js` suffix keeps Vitest from picking them up).
+  - Locators: `getByRole` with a name (e.g. `getByRole('button', {name: 'Search'})`), rows via `getByRole('row', {name})`. No `sleep`; `expect(...).toBeVisible()` / `toContainText()` wait automatically (auto-waiting).
+- One-time setup: `npx playwright install chromium`.

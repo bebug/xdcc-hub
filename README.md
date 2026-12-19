@@ -1,55 +1,67 @@
 # xdcc-hub
 
-Persönlicher XDCC-Downloader mit Web-Oberfläche: Suche über mehrere IRC-Server und Channels,
-Treffer live gebündelt, Download per Klick (DCC auf den Server, danach per HTTP in den Browser).
+A personal XDCC downloader with a web UI: search across several IRC servers and channels at once,
+results are bundled live, and a click starts the download (DCC to the server, then HTTP to your browser).
 
-Backend: Rust (tokio, axum). Frontend: SvelteKit (statisch, per rust-embed ins Binary eingebettet).
+Backend: Rust (tokio, axum). Frontend: SvelteKit (static build, embedded into the binary with rust-embed).
 
-> Nutzung auf eigene Verantwortung: Was du herunterlädst, liegt in deiner Verantwortung (Urheberrecht).
+> Use at your own risk: what you download is your own responsibility (copyright).
 
-## Bauen und starten
+## Build and run
 
 ```bash
-# 1) Frontend bauen (muss VOR dem Rust-Build existieren, weil es ins Binary eingebettet wird)
+# 1) Build the frontend first (it is embedded into the binary, so it must exist before the Rust build)
 cd web && npm ci && npm run build && cd ..
 
-# 2) Rust bauen
+# 2) Build the Rust binary
 cargo build --release
 
-# 3) Config anlegen (Vorlage: config.example.json) und starten
-cp config.example.json config.json   # anpassen: Server, Channels, Nick, ...
+# 3) Create a config (template: config.example.json) and start
+cp config.example.json config.json   # adjust: servers, channels, nick, ...
 ./target/release/xdcc-hub config.json 127.0.0.1:8080
 ```
 
-Dann `http://127.0.0.1:8080` öffnen. Standard-Bind ist nur localhost. Die App hat keine
-Authentifizierung: nicht ungeschützt ins Netz stellen.
+Then open `http://127.0.0.1:8080`. By default the server binds to localhost only. There is no
+authentication: do not expose it to the network unprotected.
 
-## Konfiguration (Kurzfassung)
+## Configuration (short version)
 
-`config.example.json` zeigt alle Felder. Wichtig:
+`config.example.json` shows all fields. The important ones:
 
-- `servers[]`: Host, Port, Nick, `auth` (NickServ mit `auto_register` legt bei Bedarf einen
-  Wegwerf-Account an; Zugangsdaten landen in `accounts.json`, chmod 600, nicht im Repo),
-  `channels[]` mit `search.command` (`{query}` wird ersetzt), `search.reply`
-  (`channel` | `notice` | `private`) und `result_pattern` (Regex mit `pack`, `size`, `name`).
-- `search`: `first_wait_ms`, `idle_ms`, `max_ms`, `max_queued` (Live-Suche und Warteschlange).
-- `download`: `offer_wait_ms` (Standard 30 min, Bot-Queues), `passive_ip` und `passive_ports`
-  (für Passive/Reverse DCC: deine öffentliche IPv4, Ports im Router weiterleiten).
+- `servers[]`: host, port, nick, `auth` (NickServ with `auto_register` creates a throw-away account
+  when needed; the credentials end up in `accounts.json`, chmod 600, never in the repo) and
+  `channels[]` with `search.command` (`{query}` is replaced), `search.reply`
+  (`channel` | `notice` | `private`) and `result_pattern` (a regex with the groups `pack`, `size`, `name`).
+  Optional per channel: `search.match_query` (keep only results containing all query words; off by default).
+- `search`: `first_wait_ms`, `idle_ms`, `max_ms`, `max_queued` (live search timing and queue limit;
+  the search after the `max_queued`-th is refused immediately with HTTP 429).
+- `download`: `offer_wait_ms` (default 30 min, for bot queues), `passive_ip` and `passive_ports`
+  (for passive/reverse DCC: your public IPv4; forward the ports on your router).
 
-TLS zum IRC-Server ist noch nicht umgesetzt (`"tls": true` hat noch keine Wirkung).
+TLS to the IRC server is not implemented yet (`"tls": true` has no effect so far).
+
+## How it works
+
+- One persistent IRC connection per server (login, optional NickServ, join, reconnect with backoff).
+- A search sends the query to all joined channels and streams the bot replies to the browser (SSE).
+  Only one search runs per server at a time; replies carry no request id.
+- A download asks the bot (`xdcc send #N`), waits in the bot's queue if necessary, receives the file
+  via DCC (active or passive) onto the server's disk and then serves it over HTTP with range support.
+- Each browser window has its own random client id: searches and downloads of one window are not
+  shown to another. This separates windows, it is not authentication.
 
 ## Tests
 
 ```bash
-cargo test                                    # Unit- und Fake-Server-Tests
-cargo test -- --ignored --test-threads=1      # Live-Tests, brauchen das lokale Testbed
-cd web && npx vitest run                      # Frontend-Logik
-cd web && npx playwright test                 # E2E im Browser (siehe web/TESTING.md)
+cargo test                                    # unit and fake-server tests
+cargo test -- --ignored --test-threads=1      # live tests, need the local testbed
+cd web && npx vitest run                      # frontend logic
+cd web && npx playwright test                 # end-to-end in the browser (see web/TESTING.md)
 ```
 
-Das lokale Testbed (Ergo-IRC-Server und Test-Bots) liegt ausserhalb des Repos; Aufbau und Befehle
-stehen in `PROJECT.md`.
+The local testbed (Ergo IRC server and test bots) lives outside the repo; its setup and commands are
+described in `PROJECT.md` (written in German).
 
-## Projektstand
+## Project status
 
-Architektur, Entscheidungen, Roadmap und Lauf-Log: [`PROJECT.md`](PROJECT.md).
+Architecture, decisions, roadmap and run log: [`PROJECT.md`](PROJECT.md) (German).
