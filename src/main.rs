@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+mod api;
 mod backoff;
 mod client;
 mod config;
