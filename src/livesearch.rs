@@ -243,13 +243,13 @@ mod tests {
     fn cfg(port: u16, nick: &str) -> Config {
         let json = format!(
             r##"{{"download_dir":"d","servers":[{{"id":"fake","host":"127.0.0.1","port":{port},"nick":"{nick}",
-            "channels":[{{"name":"#a","search":{{"command":"@find {{query}}","reply":"channel"}},
+            "channels":[{{"name":"#a","search":{{"command":"!s {{query}}","reply":"channel"}},
             "result_pattern":"xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"}}]}}]}}"##
         );
         Config::parse(&json).unwrap()
     }
 
-    /// Fake server: welcomes, echoes JOIN, answers "@find x" with two lines (one duplicate).
+    /// Fake server: welcomes, echoes JOIN, answers "!s x" with two lines (one duplicate).
     #[tokio::test]
     async fn collects_bot_replies() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -263,7 +263,7 @@ mod tests {
                     w.write_all(b":s 001 me :hi\r\n").await.unwrap();
                 } else if line == "JOIN #a" {
                     w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
-                } else if line == "PRIVMSG #a :@find x" {
+                } else if line == "PRIVMSG #a :!s x" {
                     let l = ":Bot!b@h PRIVMSG #a :xdcc send #1 [1MB] one.x.mkv\r\n\
                              :Bot!b@h PRIVMSG #a :xdcc send #1 [1MB] one.x.mkv\r\n\
                              :Bot!b@h PRIVMSG #a :chatter\r\n\
@@ -302,7 +302,7 @@ mod tests {
                     w.write_all(b":s 001 me :hi\r\n").await.unwrap();
                 } else if line == "JOIN #a" {
                     w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
-                } else if line == "PRIVMSG #a :@find big buck" {
+                } else if line == "PRIVMSG #a :!s big buck" {
                     let l = ":Bot!b@h PRIVMSG #a :xdcc send #1 [1MB] Big.Buck.Bunny.mkv\r\n\
                              :Bot!b@h PRIVMSG #a :xdcc send #2 [2MB] Sintel.2010.mkv\r\n\
                              :Bot!b@h PRIVMSG #a :xdcc send #3 [3MB] Tears.of.Steel.mkv\r\n";
@@ -339,7 +339,7 @@ mod tests {
                     w.write_all(b":s 001 me :hi\r\n").await.unwrap();
                 } else if line == "JOIN #a" {
                     w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
-                } else if let Some(q) = line.strip_prefix("PRIVMSG #a :@find ") {
+                } else if let Some(q) = line.strip_prefix("PRIVMSG #a :!s ") {
                     let name = if q == "alpha" {
                         "Alpha.File.mkv"
                     } else {
@@ -397,7 +397,7 @@ mod tests {
                     w.write_all(b":s 001 me :hi\r\n").await.unwrap();
                 } else if line == "JOIN #a" {
                     w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
-                } else if line == "PRIVMSG #a :@find mkv" {
+                } else if line == "PRIVMSG #a :!s mkv" {
                     let l = ":Bot!b@h NOTICE me :xdcc send #1 [1MB] mine.mkv\r\n\
                              :Bot!b@h PRIVMSG #a :xdcc send #2 [2MB] public.mkv\r\n\
                              :Bot!b@h PRIVMSG me :xdcc send #3 [3MB] private-msg.mkv\r\n";
@@ -437,7 +437,7 @@ mod tests {
                     w.write_all(b":s 001 me :hi\r\n").await.unwrap();
                 } else if line == "JOIN #a" {
                     w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
-                } else if let Some(q) = line.strip_prefix("PRIVMSG #a :@find ") {
+                } else if let Some(q) = line.strip_prefix("PRIVMSG #a :!s ") {
                     o2.lock()
                         .unwrap()
                         .push(format!("{q}@{:?}", std::time::Instant::now()));
@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(order.lock().unwrap().len(), 2);
     }
 
-    /// Fake server that answers "@find x" with replies at the given delays (ms) after the query.
+    /// Fake server that answers "!s x" with replies at the given delays (ms) after the query.
     async fn slow_bot(delays: Vec<u64>) -> u16 {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
@@ -482,7 +482,7 @@ mod tests {
                         .write_all(b":me!u@h JOIN #a\r\n")
                         .await
                         .unwrap();
-                } else if line == "PRIVMSG #a :@find x" {
+                } else if line == "PRIVMSG #a :!s x" {
                     for (i, d) in delays.iter().copied().enumerate() {
                         let w = w.clone();
                         tokio::spawn(async move {
@@ -605,9 +605,9 @@ mod tests {
     async fn live_search_big_hits_movies_and_music() {
         let json = r##"{"download_dir":"d","servers":[{"id":"local","host":"127.0.0.1","port":6667,"nick":"hubsearch",
             "channels":[
-            {"name":"#movies","search":{"command":"@find {query}","reply":"channel"},
+            {"name":"#movies","search":{"command":"!s {query}","reply":"channel"},
              "result_pattern":"xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"},
-            {"name":"#music","search":{"command":"@find {query}","reply":"channel"},
+            {"name":"#music","search":{"command":"!s {query}","reply":"channel"},
              "result_pattern":"xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"}]}]}"##;
         let c = Config::parse(json).unwrap();
         let hub = Hub::start(&c.servers, &no_accounts());

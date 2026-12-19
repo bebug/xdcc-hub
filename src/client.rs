@@ -104,7 +104,7 @@ mod tests {
             .await
             .unwrap();
         c.join("#movies").await.unwrap();
-        c.send(&Message::new("PRIVMSG", &["#movies", "@find big"]))
+        c.send(&Message::new("PRIVMSG", &["#movies", "!s big"]))
             .await
             .unwrap();
         let found = tokio::time::timeout(std::time::Duration::from_secs(5), async {

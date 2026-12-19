@@ -159,8 +159,17 @@ pub struct Channel {
     pub result_pattern: String,
 }
 
+/// The search trigger most XDCC channels understand.
+pub const DEFAULT_SEARCH_COMMAND: &str = "!s {query}";
+
+fn default_search_command() -> String {
+    DEFAULT_SEARCH_COMMAND.into()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Search {
+    /// Message sent to the channel; `{query}` is replaced. Default: `!s {query}`.
+    #[serde(default = "default_search_command")]
     pub command: String,
     /// Where the bot answers: `channel` (message in the channel), `notice` (NOTICE to our nick)
     /// or `private` (PRIVMSG or NOTICE to our nick).
@@ -314,7 +323,7 @@ mod tests {
     fn rejects_dup_ids_and_missing_query() {
         let bad = EXAMPLE.replace("example-net", "local");
         assert!(matches!(Config::parse(&bad), Err(ConfigError::Invalid(_))));
-        let bad = EXAMPLE.replacen("@find {query}", "@find", 1);
+        let bad = EXAMPLE.replacen("@search {query}", "@search", 1);
         assert!(Config::parse(&bad).is_err());
     }
 
@@ -339,5 +348,22 @@ mod tests {
         assert!(Config::parse(&mini(r#""passive_ports":"0-10""#)).is_err());
         let c = Config::parse(&mini("")).unwrap();
         assert!(c.download.passive().unwrap().ip.is_none());
+    }
+
+    #[test]
+    fn search_command_defaults_to_bang_s() {
+        let json = r##"{"download_dir":"d","servers":[{"id":"a","host":"h","port":1,"nick":"n",
+            "channels":[{"name":"#a","search":{"reply":"channel"},
+            "result_pattern":"(?P<pack>\\d+) (?P<size>\\S+) (?P<name>.+)"}]}]}"##;
+        let c = Config::parse(json).unwrap();
+        assert_eq!(c.servers[0].channels[0].search.command, "!s {query}");
+        assert_eq!(
+            crate::search::render_command(&c.servers[0].channels[0].search.command, "big"),
+            "!s big"
+        );
+        // an explicit command still wins
+        let json2 = json.replace("\"reply\"", "\"command\":\"@search {query}\",\"reply\"");
+        let c = Config::parse(&json2).unwrap();
+        assert_eq!(c.servers[0].channels[0].search.command, "@search {query}");
     }
 }

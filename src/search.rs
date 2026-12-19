@@ -125,7 +125,7 @@ mod tests {
         Channel {
             name: "#movies".into(),
             search: Search {
-                command: "@find {query}".into(),
+                command: "!s {query}".into(),
                 reply: "channel".into(),
                 match_query: true,
             },
@@ -162,10 +162,7 @@ mod tests {
 
     #[test]
     fn renders_and_dedupes() {
-        assert_eq!(
-            render_command("@find {query}", " foo bar "),
-            "@find foo bar"
-        );
+        assert_eq!(render_command("!s {query}", " foo bar "), "!s foo bar");
         let p = ResultParser::new(&chan()).unwrap();
         let l = "xdcc send #1 [1MB] a";
         let a = p.parse("s", "#c", "B", l).unwrap();

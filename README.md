@@ -30,7 +30,7 @@ authentication: do not expose it to the network unprotected.
 
 - `servers[]`: host, port, nick, `auth` (NickServ with `auto_register` creates a throw-away account
   when needed; the credentials end up in `accounts.json`, chmod 600, never in the repo) and
-  `channels[]` with `search.command` (`{query}` is replaced), `search.reply`
+  `channels[]` with `search.command` (optional, default `!s {query}`; `{query}` is replaced), `search.reply`
   (`channel` | `notice` | `private`) and `result_pattern` (a regex with the groups `pack`, `size`, `name`).
   Optional per channel: `search.match_query` (keep only results containing all query words; off by default).
 - `search`: `first_wait_ms`, `idle_ms`, `max_ms`, `max_queued` (live search timing and queue limit;

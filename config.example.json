@@ -18,7 +18,6 @@
         {
           "name": "#movies",
           "search": {
-            "command": "@find {query}",
             "reply": "channel"
           },
           "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
@@ -26,7 +25,6 @@
         {
           "name": "#music",
           "search": {
-            "command": "@find {query}",
             "reply": "channel"
           },
           "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"

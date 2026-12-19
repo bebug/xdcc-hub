@@ -227,7 +227,7 @@ pub(crate) mod tests {
     pub(crate) fn server_json(port: u16, nick: &str, channels: &[&str]) -> Server {
         let chans: Vec<String> = channels
             .iter()
-            .map(|c| format!(r##"{{"name":"{c}","search":{{"command":"@find {{query}}","reply":"channel"}},"result_pattern":"xdcc send #(?P<pack>\\d+) (?P<size>\\S+) (?P<name>.+)"}}"##))
+            .map(|c| format!(r##"{{"name":"{c}","search":{{"command":"!s {{query}}","reply":"channel"}},"result_pattern":"xdcc send #(?P<pack>\\d+) (?P<size>\\S+) (?P<name>.+)"}}"##))
             .collect();
         let json = format!(
             r#"{{"download_dir":"d","servers":[{{"id":"t","host":"127.0.0.1","port":{port},"nick":"{nick}","channels":[{}]}}]}}"#,

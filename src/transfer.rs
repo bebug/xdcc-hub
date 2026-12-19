@@ -485,7 +485,7 @@ pub(crate) mod tests {
     #[ignore]
     async fn live_download_from_testbed() {
         let json = r##"{"download_dir":"d","servers":[{"id":"local","host":"127.0.0.1","port":6667,"nick":"hubdl",
-            "channels":[{"name":"#music","search":{"command":"@find {query}","reply":"channel"},
+            "channels":[{"name":"#music","search":{"command":"!s {query}","reply":"channel"},
             "result_pattern":"(?P<pack>\\d+) (?P<name>.+)"}]}]}"##;
         let c = Config::parse(json).unwrap();
         let hub = Hub::start(&c.servers, &no_accounts());
