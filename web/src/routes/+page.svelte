@@ -348,6 +348,10 @@
   .sort { color: var(--muted); font-size: 0.9rem; display: flex; gap: 0.5rem; align-items: center; }
   select { font: inherit; color: var(--text); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.25rem 0.5rem; }
   .name { word-break: break-all; }
+  /* a long file name wraps inside its own column; it must never squeeze the other columns ("Down/load") */
+  td.name { word-break: normal; overflow-wrap: anywhere; min-width: 14rem; }
+  th, td:not(.name) { white-space: nowrap; }
+  td button { white-space: nowrap; }
   .mono { font-family: var(--mono); color: var(--muted); }
   .badge { font-family: var(--mono); font-size: 0.85rem; padding: 0.1rem 0.45rem; border-radius: 6px; background: var(--card); border: 1px solid var(--border); white-space: nowrap; }
   .tag { font-size: 0.85rem; color: var(--accent); white-space: nowrap; }
@@ -394,7 +398,8 @@
     .scroll table, .scroll tbody { display: block; }
     caption, thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
     tr { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.6rem; margin: 0.5rem 0; padding: 0.7rem 0.75rem; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); }
-    td { display: block; padding: 0; border: 0; }
+    td { display: block; padding: 0; border: 0; white-space: normal; }
+    td.name { min-width: 0; }
     td:nth-child(1) { flex: 0 0 auto; }
     td.name { flex: 1 1 calc(100% - 2rem); font-weight: 600; }
     td:nth-child(3) { margin-left: 1.9rem; }
