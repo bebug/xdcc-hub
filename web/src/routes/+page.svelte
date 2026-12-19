@@ -59,6 +59,7 @@
     speeds = { ...speeds, [d.id]: d.status === 'running' ? s.speed : 0 };
     if (d.status === 'done' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} fertig`); }
     if (d.status === 'failed' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} fehlgeschlagen`, 'err'); }
+    if (d.status === 'cancelled' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} abgebrochen`); }
   }
 
   async function download(hit) {
@@ -72,6 +73,11 @@
   }
 
   const retry = (d) => download({ server: d.server, bot: d.bot, pack: d.pack });
+
+  async function cancel(d) {
+    const r = await fetch(`/api/downloads/${d.id}/cancel`, { method: 'POST' });
+    if (!r.ok && r.status !== 409) error = await r.text();
+  }
 
   let qEl;
 
@@ -186,7 +192,10 @@
           {/if}
           <span class="grow"></span>
           {#if d.status === 'done'}<a href={`/api/downloads/${d.id}/file`} download>Datei {d.id} laden</a>{/if}
-          {#if d.status === 'failed'}
+          {#if d.status === 'running'}
+            <button type="button" onclick={() => cancel(d)} aria-label={`Abbrechen ${d.id}`} title="Abbrechen">✕</button>
+          {/if}
+          {#if d.status === 'failed' || d.status === 'cancelled'}
             <button type="button" onclick={() => retry(d)} aria-label={`Wiederholen ${d.id}`} title="Wiederholen">↻</button>
           {/if}
         </div>

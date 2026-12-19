@@ -104,6 +104,6 @@ export function formatEta(s) {
 export function statusClass(status) {
   if (status === 'done') return 'ok';
   if (status === 'failed' || status === 'error') return 'err';
-  if (status === 'queued' || status === 'waiting') return 'warn';
+  if (status === 'queued' || status === 'waiting' || status === 'cancelled') return 'warn';
   return 'run';
 }

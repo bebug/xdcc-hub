@@ -80,6 +80,7 @@ describe('Speed/ETA', () => {
   it('statusClass', () => {
     expect(statusClass('done')).toBe('ok');
     expect(statusClass('failed')).toBe('err');
+    expect(statusClass('cancelled')).toBe('warn');
     expect(statusClass('downloading')).toBe('run');
   });
 });
