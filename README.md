@@ -55,6 +55,13 @@ Basic auth sends the password with every request in clear text: it keeps casual 
 home network, it does not protect against someone who can sniff the traffic (put TLS in front for that).
 Without `web_auth` and with a non-local `bind` the app logs a warning at start.
 
+### Stopping
+
+Ctrl-C or `SIGTERM` (`systemctl stop`, `docker stop`) shuts the app down in order: no new requests, live
+streams end, short requests finish (open connections are closed after 10 s), running downloads stop but
+keep their `.part` files (the next start resumes them if the bot allows), every IRC server gets a `QUIT`,
+and the mDNS name is withdrawn. A second signal exits immediately.
+
 ## Configuration (short version)
 
 `config.example.json` shows all fields. The important ones:

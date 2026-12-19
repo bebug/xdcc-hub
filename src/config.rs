@@ -85,6 +85,7 @@ impl DownloadSettings {
                     == Some(crate::risk::RiskyMode::Block),
                 resume: self.resume,
                 resume_wait: Duration::from_secs(self.resume_wait_secs),
+                keep_parts: Default::default(),
             },
         })
     }

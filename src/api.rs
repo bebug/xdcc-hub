@@ -114,6 +114,8 @@ pub struct AppState {
     search_events: broadcast::Sender<SearchEvent>,
     pub hub: Hub,
     status_events: broadcast::Sender<ServerStatus>,
+    /// `true` once the app is shutting down: event streams end so that open connections can close.
+    stopping: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// Identifies one browser window (random id kept in its sessionStorage). This separates what each
@@ -191,6 +193,7 @@ impl AppState {
             downloads: Arc::default(),
             next_id: Arc::new(AtomicU64::new(1)),
             aborts: Arc::default(),
+            stopping: Arc::new(tokio::sync::watch::channel(false).0),
             events: broadcast::channel(256).0,
             searches: Arc::default(),
             next_search_id: Arc::new(AtomicU64::new(1)),
@@ -336,6 +339,37 @@ impl AppState {
 
     /// Start the background job that deletes old files (see `download.retention_secs`).
     /// Must be called inside a tokio runtime.
+    /// First step of a shutdown: end the live event streams (they would keep the HTTP server from
+    /// finishing) and make aborted transfers keep their partial files for the next start.
+    pub fn begin_shutdown(&self) {
+        self.dcc
+            .limits
+            .keep_parts
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stopping.send_replace(true);
+    }
+
+    /// Second step, after the HTTP server is done: stop running downloads (their `.part` files stay,
+    /// a later start resumes them), say QUIT to every IRC server and stop the connections.
+    pub async fn finish_shutdown(&self) {
+        self.begin_shutdown();
+        let running: Vec<_> = std::mem::take(&mut *self.aborts.lock().unwrap())
+            .into_values()
+            .collect();
+        if !running.is_empty() {
+            tracing::info!(
+                "stopping {} running download(s); partial files are kept for resume",
+                running.len()
+            );
+        }
+        for h in running {
+            h.abort();
+        }
+        self.hub
+            .shutdown("xdcc-hub shutting down", Duration::from_secs(2))
+            .await;
+    }
+
     pub fn spawn_cleanup(&self) {
         let secs = self.cfg.download.retention_secs;
         if secs == 0 {
@@ -799,11 +833,16 @@ async fn events(
             }
         }
     });
-    Ok(Sse::new(first.chain(futures_util::stream::select(
-        futures_util::stream::select(live, status_live),
-        search_live,
-    )))
-    .keep_alive(KeepAlive::default()))
+    let mut stop = st.stopping.subscribe();
+    let stream = first
+        .chain(futures_util::stream::select(
+            futures_util::stream::select(live, status_live),
+            search_live,
+        ))
+        .take_until(async move {
+            let _ = stop.wait_for(|s| *s).await;
+        });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 #[derive(Deserialize)]
@@ -1269,6 +1308,41 @@ mod tests {
         assert_eq!((s, b.as_str()), (StatusCode::OK, "[]"));
         let (s, _) = get_req(router(st), "/api/downloads/7").await;
         assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn event_streams_end_when_the_app_shuts_down() {
+        let st = empty_state();
+        let r = router(st.clone())
+            .oneshot(
+                Request::get("/api/events?client=testclient1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut s = r.into_body().into_data_stream();
+        // while the app runs the stream stays open (nothing to send yet)
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), s.next())
+                .await
+                .is_err()
+        );
+        st.begin_shutdown();
+        let ended = tokio::time::timeout(Duration::from_secs(3), async {
+            while s.next().await.is_some() {}
+        })
+        .await;
+        assert!(
+            ended.is_ok(),
+            "the event stream must end, otherwise the HTTP server never stops"
+        );
+        assert!(
+            st.dcc
+                .limits
+                .keep_parts
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
     }
 
     #[tokio::test]

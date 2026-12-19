@@ -24,6 +24,7 @@ mod webauth;
 
 use anyhow::{Context, Result};
 use std::path::Path;
+use std::time::Duration;
 
 /// Usage: `xdcc-hub [config.json] [bind-addr]` (defaults: `config.json`, `127.0.0.1:8080`).
 #[tokio::main]
@@ -48,6 +49,7 @@ async fn main() -> Result<()> {
         None => None,
     };
     let state = api::AppState::new(cfg);
+    let stopper = state.clone();
     state.spawn_cleanup();
     let mut app = api::router(state).fallback(static_files::static_handler);
     match &web_auth {
@@ -76,8 +78,60 @@ async fn main() -> Result<()> {
         }
         None => None,
     };
-    axum::serve(listener, app).await?;
+    // Graceful shutdown on Ctrl-C / SIGTERM (systemd stop, docker stop): stop accepting requests, end
+    // the live streams, let short requests finish, keep partial downloads for resume, leave IRC with
+    // QUIT and withdraw the mDNS name. A second signal ends the process immediately.
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+    tokio::select! {
+        r = &mut server => {
+            // the server ended by itself: that is an error
+            return r.context("server task")?.context("server stopped");
+        }
+        sig = shutdown_signal() => tracing::info!("{sig} received: shutting down (press again to force)"),
+    }
+    tokio::spawn(async {
+        let s = shutdown_signal().await;
+        tracing::warn!("{s} again: exiting now");
+        std::process::exit(130);
+    });
+    stopper.begin_shutdown();
+    let _ = stop_tx.send(());
+    if tokio::time::timeout(Duration::from_secs(10), &mut server)
+        .await
+        .is_err()
+    {
+        tracing::warn!("open connections did not finish within 10 s: closing them");
+        server.abort();
+    }
+    stopper.finish_shutdown().await;
+    if let Some(d) = _mdns {
+        let _ = d.shutdown(); // goodbye packets: the name disappears from other devices
+    }
+    tracing::info!("bye");
     Ok(())
+}
+
+/// Wait for Ctrl-C or SIGTERM; returns the name of the signal.
+async fn shutdown_signal() -> &'static str {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut term), Ok(mut int)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
+        // cannot install handlers: never resolve (the process then ends the hard way)
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = term.recv() => "SIGTERM",
+        _ = int.recv() => "SIGINT",
+    }
 }
 
 /// Does `bind` (`ip:port`) only accept connections from this machine?

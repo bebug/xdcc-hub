@@ -54,6 +54,21 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
+    /// Leave the network politely: send `QUIT`, give the server a moment to close the connection,
+    /// then stop the connection task for good (no reconnect). Safe to call on a connection that is
+    /// not up (it is simply stopped).
+    pub async fn quit(&self, reason: &str, wait: Duration) {
+        if self.status.borrow().state == ConnState::Connected {
+            let _ = self
+                .cmd_tx
+                .send_timeout(Message::new("QUIT", &[reason]), Duration::from_millis(500))
+                .await;
+            self.wait_status(wait, |s| s.state != ConnState::Connected)
+                .await;
+        }
+        self._guard.0.abort();
+    }
+
     pub fn status(&self) -> ServerStatus {
         self.status.borrow().clone()
     }
@@ -183,6 +198,11 @@ impl Hub {
 
     pub fn get(&self, id: &str) -> Option<&ServerHandle> {
         self.handles.iter().find(|h| h.id == id)
+    }
+
+    /// QUIT on every server in parallel, then stop all connection tasks.
+    pub async fn shutdown(&self, reason: &str, wait: Duration) {
+        futures_util::future::join_all(self.handles.iter().map(|h| h.quit(reason, wait))).await;
     }
 
     pub fn handles(&self) -> &[ServerHandle] {
@@ -354,6 +374,76 @@ pub(crate) mod tests {
             g2 >= g1 + Duration::from_millis(1500),
             "second retry waits longer (no reset after a short session): {g1:?} then {g2:?}"
         );
+    }
+
+    /// Shutdown: the server sees QUIT, and the connection is NOT re-established afterwards.
+    #[tokio::test]
+    async fn quit_says_goodbye_and_does_not_reconnect() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a2 = Arc::clone(&accepts);
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                a2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (r, mut w) = s.into_split();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut r = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = r.next_line().await {
+                        if line.starts_with("NICK") {
+                            w.write_all(b":s 001 n :hi\r\n").await.unwrap();
+                        } else if line.starts_with("QUIT") {
+                            let _ = tx.send(line);
+                            return; // closes the connection like a real server
+                        }
+                    }
+                });
+            }
+        });
+        let h = spawn(server_json(port, "n", &["#a"]), no_accounts());
+        let mut st = h.watch_status();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            st.wait_for(|s| s.state == ConnState::Connected),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let t = std::time::Instant::now();
+        h.quit("bye now", Duration::from_secs(2)).await;
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "quit returns as soon as the server closed: {:?}",
+            t.elapsed()
+        );
+        let line = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line, "QUIT :bye now");
+        // well past the first reconnect delay: no second connection
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no reconnect after QUIT"
+        );
+    }
+
+    #[tokio::test]
+    async fn quit_on_a_connection_that_is_down_just_stops_it() {
+        // nothing listens: the task keeps trying to connect
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let h = spawn(server_json(port, "n", &["#a"]), no_accounts());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let t = std::time::Instant::now();
+        h.quit("bye", Duration::from_secs(2)).await;
+        assert!(t.elapsed() < Duration::from_millis(500));
     }
 
     #[tokio::test]

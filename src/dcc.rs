@@ -245,6 +245,9 @@ pub struct DccLimits {
     pub resume: bool,
     /// How long to wait for the bot's `DCC ACCEPT` before downloading from the start instead.
     pub resume_wait: Duration,
+    /// Set while the app shuts down: aborted transfers keep their `.part` file (resumable) instead of
+    /// deleting it. Shared by all clones of the limits.
+    pub keep_parts: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for DccLimits {
@@ -257,6 +260,7 @@ impl Default for DccLimits {
             block_risky: false,
             resume: true,
             resume_wait: Duration::from_secs(10),
+            keep_parts: Default::default(),
         }
     }
 }
@@ -439,11 +443,16 @@ async fn publish(part: &Path, fin: &Path) -> Result<()> {
 }
 
 /// Deletes the partial file on drop unless disarmed (set to `None`).
-struct PartGuard(Option<PathBuf>);
+struct PartGuard(
+    Option<PathBuf>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+);
 
 impl Drop for PartGuard {
     fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
+        if let Some(p) = self.0.take()
+            && !self.1.load(std::sync::atomic::Ordering::SeqCst)
+        {
             let _ = std::fs::remove_file(p);
         }
     }
@@ -503,7 +512,7 @@ async fn receive(
     };
     // A cancelled task (dropped future) or a hard error removes the part file; a broken
     // connection keeps it (see `keep_part`) so that the next attempt can resume.
-    let mut guard = PartGuard(Some(part_path.clone()));
+    let mut guard = PartGuard(Some(part_path.clone()), limits.keep_parts.clone());
     let mut buf = vec![0u8; 64 * 1024];
     let _ = progress.send(Progress {
         received,
@@ -1161,6 +1170,32 @@ mod tests {
             !dir3.join("c.bin.part").exists(),
             "cancelled download leaves no part file"
         );
+    }
+
+    /// Shutdown (not a user cancel): the aborted transfer leaves its `.part`, the next start resumes it.
+    #[tokio::test]
+    async fn shutdown_abort_keeps_the_part_file_for_resume() {
+        let (tx, _rx) = watch::channel(Progress::default());
+        let dir = tmpdir("shutdown-keep");
+        let port = sender(1000, true).await;
+        let limits = lax();
+        let keep = limits.keep_parts.clone();
+        let (d, t) = (dir.clone(), tx.clone());
+        let task = tokio::spawn(async move {
+            download(&offer(port, "s.bin", 5000), &d, &t, &limits, None).await
+        });
+        let part = dir.join("s.bin.part");
+        for _ in 0..100 {
+            if std::fs::metadata(&part).is_ok_and(|m| m.len() >= 1000) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        keep.store(true, std::sync::atomic::Ordering::SeqCst); // what AppState::begin_shutdown does
+        task.abort();
+        let _ = task.await;
+        assert!(part.exists(), "partial file survives a shutdown");
+        assert_eq!(find_resumable(&dir, &offer(1, "s.bin", 5000)), Some(1000));
     }
 
     #[tokio::test]
