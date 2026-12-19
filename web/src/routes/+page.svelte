@@ -46,21 +46,30 @@
 
 <main>
   <h1>xdcc-hub</h1>
-  <form onsubmit={search}>
-    <input bind:value={q} placeholder="Suche…" autofocus />
-    <button disabled={searching}>{searching ? 'suche…' : 'Suchen'}</button>
+  <form role="search" onsubmit={search}>
+    <label for="q">Suche</label>
+    <input id="q" type="search" bind:value={q} placeholder="Suche…" />
+    <button type="submit" disabled={searching}>{searching ? 'suche…' : 'Suchen'}</button>
   </form>
-  {#if error}<p class="err">{error}</p>{/if}
+  {#if error}<p class="err" role="alert">{error}</p>{/if}
 
   {#if results.length}
     <table>
-      <thead><tr><th>Name</th><th>Grösse</th><th>Bot</th><th>Pack</th><th>Channel</th><th></th></tr></thead>
+      <caption>Suchergebnisse</caption>
+      <thead>
+        <tr>
+          <th scope="col">Name</th><th scope="col">Grösse</th><th scope="col">Bot</th>
+          <th scope="col">Pack</th><th scope="col">Channel</th><th scope="col">Aktion</th>
+        </tr>
+      </thead>
       <tbody>
         {#each results as hit}
           <tr>
             <td>{hit.name}</td><td>{hit.size}</td><td>{hit.bot}</td>
             <td>#{hit.pack}</td><td>{hit.server}/{hit.channel}</td>
-            <td><button onclick={() => download(hit)}>Download</button></td>
+            <td>
+              <button type="button" onclick={() => download(hit)} aria-label={`Download ${hit.name}`}>Download</button>
+            </td>
           </tr>
         {/each}
       </tbody>
@@ -70,10 +79,10 @@
   {#if Object.keys(downloads).length}
     <h2>Downloads</h2>
     {#each Object.values(downloads).reverse() as d (d.id)}
-      <div class="dl">
+      <div class="dl" role="group" aria-label={`Download ${d.id}`}>
         <span>#{d.id} {d.bot} pack {d.pack} — {d.status}</span>
-        <progress max="100" value={pct(d)}></progress> {pct(d)}%
-        {#if d.status === 'done'}<a href={`/api/downloads/${d.id}/file`}>Datei</a>{/if}
+        <progress max="100" value={pct(d)} aria-label={`Fortschritt Download ${d.id}`}></progress> {pct(d)}%
+        {#if d.status === 'done'}<a href={`/api/downloads/${d.id}/file`} download>Datei {d.id} laden</a>{/if}
         {#if d.error}<span class="err">{d.error}</span>{/if}
       </div>
     {/each}
@@ -84,6 +93,7 @@
   main { font-family: system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
   input { width: 60%; padding: 0.4rem; }
   table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+  caption { text-align: left; font-weight: bold; }
   th, td { text-align: left; padding: 0.3rem 0.5rem; border-bottom: 1px solid #ddd; }
   .dl { margin: 0.4rem 0; }
   .err { color: #b00; }
