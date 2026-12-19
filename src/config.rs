@@ -44,6 +44,10 @@ pub struct DownloadSettings {
     pub dcc_idle_timeout_secs: u64,
     /// Downloads running or waiting in a bot queue at the same time; the next request gets HTTP 429.
     pub max_parallel_downloads: usize,
+    /// Continue left-over partial files with `DCC RESUME` (a failed download that is retried).
+    pub resume: bool,
+    /// Seconds to wait for the bot's `DCC ACCEPT`; then the file is downloaded from the start.
+    pub resume_wait_secs: u64,
 }
 
 impl DownloadSettings {
@@ -56,6 +60,8 @@ impl DownloadSettings {
                 max_file_size: self.max_file_size_mb.saturating_mul(1024 * 1024),
                 connect_timeout: Duration::from_secs(self.dcc_connect_timeout_secs),
                 idle_timeout: Duration::from_secs(self.dcc_idle_timeout_secs),
+                resume: self.resume,
+                resume_wait: Duration::from_secs(self.resume_wait_secs),
             },
         })
     }
@@ -110,6 +116,8 @@ impl Default for DownloadSettings {
             dcc_connect_timeout_secs: 20,
             dcc_idle_timeout_secs: 60,
             max_parallel_downloads: 8,
+            resume: true,
+            resume_wait_secs: 10,
         }
     }
 }
@@ -309,8 +317,9 @@ impl Config {
             || d.dcc_connect_timeout_secs == 0
             || d.dcc_idle_timeout_secs == 0
             || d.max_parallel_downloads == 0
+            || d.resume_wait_secs == 0
         {
-            return bad("download: max_file_size_mb, dcc_connect_timeout_secs, dcc_idle_timeout_secs and max_parallel_downloads must be > 0".into());
+            return bad("download: max_file_size_mb, dcc_connect_timeout_secs, dcc_idle_timeout_secs, max_parallel_downloads and resume_wait_secs must be > 0".into());
         }
         if self.download.offer_wait_ms == 0 {
             return bad("download.offer_wait_ms must be > 0".into());

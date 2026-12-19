@@ -14,6 +14,11 @@ DCC_BIND = "127.0.0.1" if DCC_IP == "127.0.0.1" else "0.0.0.0"
 TRIGGERS = ("@find ", "!s ", "!xdccfind ", "@search ", "!search ")
 PASSIVE = os.environ.get("XDCC_PASSIVE") == "1"  # offer reverse (passive) DCC
 PENDING = {}  # token -> (name, size)
+RESUME_AT = {}  # active DCC: listening port -> resume position;  passive DCC: token -> position
+NORESUME = os.environ.get("XDCC_NORESUME") == "1"  # ignore DCC RESUME (bot without resume support)
+DROP_AT = int(os.environ.get("XDCC_DROP_AT", "0"))  # close the connection after N bytes, once per file
+DROPPED = {}  # name -> time of the cut; a retry within DROP_RETRY_WINDOW is not cut again
+DROP_RETRY_WINDOW = 20
 QUEUE_DELAY = float(os.environ.get("XDCC_QUEUE_DELAY", "0"))  # seconds the bot keeps us "queued"
 REPLY = os.environ.get("XDCC_REPLY", "channel")
 RATE = int(os.environ.get("XDCC_RATE", "0"))  # bytes/s; 0 = fast (default). Slow mode for cancel tests.
@@ -23,6 +28,8 @@ CATALOG = {
     "bulk": [(f"Bulk.Item.{i:03d}.bin", 100_000) for i in range(1, 81)],  # 80 hits for UI tests
     "slow": [("Slow.Test.File.bin", 4_000_000)],  # use with XDCC_RATE=200000 (~20 s): cancel tests
     "passive": [("Passive.Test.File.bin", 3_000_000)],
+    "flaky": [("Flaky.Test.File.bin", 3_000_000)],  # with XDCC_DROP_AT: first transfer is cut, resume finishes it
+    "noresume": [("NoResume.Test.File.bin", 3_000_000)],  # with XDCC_DROP_AT + XDCC_NORESUME
     "queue": [("Queued.Test.File.bin", 2_000_000)],
     "music": [("Test.Artist-Demo.Album.2020.flac", 8_000_000), ("Big.Band-Live.Sessions.mp3", 4_000_000)],
 }
@@ -51,25 +58,36 @@ def serve_dcc(irc, to, idx):
         c, _ = srv.accept()
     except socket.timeout:
         return
-    push_data(c, name, size)
+    push_data(c, name, size, RESUME_AT.pop(port, 0))
     srv.close()
 
 
-def push_data(c, name, size):
+def gen(seed, pos, n):
+    """Bytes pos..pos+n of the (deterministic) file: byte i = seed[i % 32]."""
+    k = pos % 32
+    return (seed * ((n + k) // 32 + 2))[k:k + n]
+
+
+def push_data(c, name, size, start=0):
     seed = hashlib.sha256(name.encode()).digest()
-    sent = 0
+    sent = start
     while sent < size:
         n = min(65536, size - sent)
-        c.sendall((seed * (n // 32 + 1))[:n]); sent += n
+        c.sendall(gen(seed, sent, n)); sent += n
         time.sleep(n / RATE if RATE else 0.005)  # throttle so progress is observable
+        if DROP_AT and sent >= DROP_AT and time.time() - DROPPED.get(name, 0) > DROP_RETRY_WINDOW:
+            DROPPED[name] = time.time()  # simulate a broken connection (the retry gets through)
+            c.close()
+            return
         c.settimeout(0.001)
         try: c.recv(4096)  # drain ACKs
         except Exception: pass
     c.close()
+    DROPPED.pop(name, None)  # finished: the next fresh download of this file may be cut again
 
 
-def connect_back(ip, port, name, size):
-    push_data(socket.create_connection((ip, port), timeout=10), name, size)
+def connect_back(ip, port, name, size, start=0):
+    push_data(socket.create_connection((ip, port), timeout=10), name, size, start)
 
 
 class Irc:
@@ -101,7 +119,15 @@ for line in irc.f:
             if len(f) >= 7 and f[6] in PENDING:
                 name, size = PENDING.pop(f[6])
                 ip = socket.inet_ntoa(struct.pack("!I", int(f[3])))
-                threading.Thread(target=connect_back, args=(ip, int(f[4]), name, size), daemon=True).start()
+                threading.Thread(target=connect_back, args=(ip, int(f[4]), name, size, RESUME_AT.pop(f[6], 0)), daemon=True).start()
+        elif not target.startswith("#") and msg.startswith("\x01DCC RESUME "):
+            if NORESUME:
+                continue  # a bot without resume support just does not answer
+            f = msg.strip("\x01").split(" ")  # DCC RESUME name port pos [token]
+            if len(f) >= 5:
+                key = f[5] if len(f) > 5 else int(f[3])
+                RESUME_AT[key] = int(f[4])
+                irc.send(f"PRIVMSG {who} :\x01DCC ACCEPT " + " ".join(f[2:]) + "\x01")
         elif not target.startswith("#") and msg.lower().startswith("xdcc send #"):
             try:
                 idx = int(msg.split("#")[1]) - 1

@@ -74,6 +74,8 @@
     "max_file_size_mb": 20480,
     "dcc_connect_timeout_secs": 20,
     "dcc_idle_timeout_secs": 60,
-    "max_parallel_downloads": 8
+    "max_parallel_downloads": 8,
+    "resume": true,
+    "resume_wait_secs": 10
   }
 }

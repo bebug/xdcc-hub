@@ -85,6 +85,98 @@ pub struct Progress {
     pub total: u64,
 }
 
+/// `DCC ACCEPT <file> <port> <position> [<token>]`: the bot agrees to resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DccAccept {
+    pub filename: String,
+    pub port: u16,
+    pub position: u64,
+    pub token: Option<String>,
+}
+
+pub fn parse_dcc_accept(payload: &str) -> Option<DccAccept> {
+    let rest = payload.trim().strip_prefix("DCC")?.trim_start();
+    let rest = strip_word_ci(rest, "ACCEPT")?.trim_start();
+    let (filename, rest) = if let Some(q) = rest.strip_prefix('"') {
+        let (name, tail) = q.split_once('"')?;
+        (name.to_string(), tail)
+    } else {
+        let (name, tail) = rest.split_once(' ')?;
+        (name.to_string(), tail)
+    };
+    let mut it = rest.split_whitespace();
+    let port: u16 = it.next()?.parse().ok()?;
+    let position: u64 = it.next()?.parse().ok()?;
+    let token = it.next().map(str::to_string);
+    Some(DccAccept {
+        filename: sanitize_filename(&filename)?,
+        port,
+        position,
+        token,
+    })
+}
+
+/// The CTCP text asking the bot to continue at `pos` (passive offers: port 0 and the bot's token).
+pub fn resume_request(offer: &DccSend, pos: u64) -> String {
+    let name = if offer.filename.contains(' ') {
+        format!("\"{}\"", offer.filename)
+    } else {
+        offer.filename.clone()
+    };
+    match &offer.token {
+        Some(t) => format!("\x01DCC RESUME {name} {} {pos} {t}\x01", offer.port),
+        None => format!("\x01DCC RESUME {name} {} {pos}\x01", offer.port),
+    }
+}
+
+/// Does `a` answer a resume request for `offer` at `pos`?
+pub fn accept_matches(a: &DccAccept, offer: &DccSend, pos: u64) -> bool {
+    a.filename.eq_ignore_ascii_case(&offer.filename)
+        && a.position == pos
+        && a.port == offer.port
+        && a.token == offer.token
+}
+
+/// Partial files that are being written right now (resuming one of those would corrupt it).
+fn active_parts() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(Default::default)
+}
+
+/// Marks a part file as in use until dropped.
+struct PartClaim(PathBuf);
+
+impl PartClaim {
+    fn new(path: &Path) -> Option<Self> {
+        active_parts()
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf())
+            .then(|| Self(path.to_path_buf()))
+    }
+}
+
+impl Drop for PartClaim {
+    fn drop(&mut self) {
+        active_parts().lock().unwrap().remove(&self.0);
+    }
+}
+
+/// A left-over `<name>.part` (not in use, smaller than the announced size, and the final name
+/// still free) that a transfer can continue; returns its length.
+pub fn find_resumable(dir: &Path, offer: &DccSend) -> Option<u64> {
+    if offer.size == 0 {
+        return None;
+    }
+    let part = dir.join(format!("{}.part", offer.filename));
+    if active_parts().lock().unwrap().contains(&part) || dir.join(&offer.filename).exists() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&part).ok()?;
+    (meta.is_file() && meta.len() > 0 && meta.len() < offer.size).then_some(meta.len())
+}
+
 /// Safety limits for one transfer (see the security notes: S1 SSRF, S2 limits, S3 overwrite).
 #[derive(Debug, Clone)]
 pub struct DccLimits {
@@ -96,6 +188,10 @@ pub struct DccLimits {
     pub connect_timeout: Duration,
     /// A transfer is aborted when no data arrives for this long.
     pub idle_timeout: Duration,
+    /// Try `DCC RESUME` when a partial file of the same name is left over.
+    pub resume: bool,
+    /// How long to wait for the bot's `DCC ACCEPT` before downloading from the start instead.
+    pub resume_wait: Duration,
 }
 
 impl Default for DccLimits {
@@ -105,6 +201,8 @@ impl Default for DccLimits {
             max_file_size: 20 * 1024 * 1024 * 1024,
             connect_timeout: Duration::from_secs(20),
             idle_timeout: Duration::from_secs(60),
+            resume: true,
+            resume_wait: Duration::from_secs(10),
         }
     }
 }
@@ -172,6 +270,7 @@ pub async fn download(
     dir: &Path,
     progress: &watch::Sender<Progress>,
     limits: &DccLimits,
+    resume: Option<u64>,
 ) -> Result<PathBuf> {
     if offer.is_passive() {
         bail!("passive offer: use download_passive");
@@ -191,7 +290,7 @@ pub async fn download(
         )
     })?
     .context("DCC connect")?;
-    receive(stream, offer, dir, progress, limits).await
+    receive(stream, offer, dir, progress, limits, resume).await
 }
 
 /// Passive (reverse) DCC: we listen, the bot connects to us. Accepts exactly ONE connection
@@ -203,6 +302,7 @@ pub async fn download_passive(
     dir: &Path,
     progress: &watch::Sender<Progress>,
     limits: &DccLimits,
+    resume: Option<u64>,
 ) -> Result<PathBuf> {
     check_offer(offer, limits)?;
     let (stream, peer) = tokio::time::timeout(accept_timeout, listener.accept())
@@ -216,7 +316,7 @@ pub async fn download_passive(
         .context("accept passive DCC connection")?;
     drop(listener); // one connection only
     tracing::info!(%peer, "passive DCC connection");
-    receive(stream, offer, dir, progress, limits).await
+    receive(stream, offer, dir, progress, limits, resume).await
 }
 
 /// `name`, then `name (1)`, `name (2)` ... (the counter goes before the extension).
@@ -286,32 +386,81 @@ impl Drop for PartGuard {
     }
 }
 
+/// Open the existing partial file for appending; it must still have exactly `pos` bytes.
+async fn open_resume(
+    dir: &Path,
+    name: &str,
+    pos: u64,
+) -> Result<(File, PathBuf, PathBuf, PartClaim)> {
+    let part = dir.join(format!("{name}.part"));
+    let claim = PartClaim::new(&part).context("the partial file is in use by another transfer")?;
+    let len = tokio::fs::metadata(&part).await?.len();
+    if len != pos {
+        bail!("partial file changed: {len} bytes instead of {pos}");
+    }
+    let fin = dir.join(name);
+    if tokio::fs::try_exists(&fin).await.unwrap_or(true) {
+        bail!("{} exists already; not resuming into it", fin.display());
+    }
+    let f = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(&part)
+        .await?;
+    Ok((f, part, fin, claim))
+}
+
+/// Keep what was received so far (a later transfer can resume it) instead of deleting it.
+async fn keep_part(file: &mut File, guard: &mut PartGuard, received: u64) {
+    let _ = file.flush().await;
+    if received > 0 {
+        guard.0 = None;
+    }
+}
+
 async fn receive(
     mut stream: TcpStream,
     offer: &DccSend,
     dir: &Path,
     progress: &watch::Sender<Progress>,
     limits: &DccLimits,
+    resume: Option<u64>,
 ) -> Result<PathBuf> {
     tokio::fs::create_dir_all(dir).await?;
-    let (mut file, part_path, final_path) = create_unique(dir, &offer.filename).await?;
-    // Removes the .part file if we bail out or the task is cancelled (dropped).
+    let (mut file, part_path, final_path, _claim, mut received) = match resume {
+        Some(pos) => {
+            let (f, p, fin, c) = open_resume(dir, &offer.filename, pos).await?;
+            tracing::info!(file = %offer.filename, pos, "resuming partial download");
+            (f, p, fin, c, pos)
+        }
+        None => {
+            let (f, p, fin) = create_unique(dir, &offer.filename).await?;
+            let claim = PartClaim::new(&p).context("part file already in use")?;
+            (f, p, fin, claim, 0)
+        }
+    };
+    // A cancelled task (dropped future) or a hard error removes the part file; a broken
+    // connection keeps it (see `keep_part`) so that the next attempt can resume.
     let mut guard = PartGuard(Some(part_path.clone()));
     let mut buf = vec![0u8; 64 * 1024];
-    let mut received: u64 = 0;
     let _ = progress.send(Progress {
         received,
         total: offer.size,
     });
     while offer.size == 0 || received < offer.size {
-        let n = tokio::time::timeout(limits.idle_timeout, stream.read(&mut buf))
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
+        let n = match tokio::time::timeout(limits.idle_timeout, stream.read(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                keep_part(&mut file, &mut guard, received).await;
+                return Err(e).context("DCC connection broken");
+            }
+            Err(_) => {
+                keep_part(&mut file, &mut guard, received).await;
+                bail!(
                     "transfer stalled: no data for {} s ({received} bytes received)",
                     limits.idle_timeout.as_secs()
-                )
-            })??;
+                );
+            }
+        };
         if n == 0 {
             break;
         }
@@ -332,10 +481,11 @@ async fn receive(
         });
     }
     file.flush().await?;
-    drop(file);
     if offer.size != 0 && received != offer.size {
+        keep_part(&mut file, &mut guard, received).await;
         bail!("incomplete transfer: {received} of {} bytes", offer.size);
     }
+    drop(file);
     publish(&part_path, &final_path).await?;
     guard.0 = None;
     Ok(final_path)
@@ -441,9 +591,15 @@ mod tests {
         });
         let dir = tmpdir("dl");
         let (tx, rx) = watch::channel(Progress::default());
-        let p = download(&offer(port, "f.bin", data.len() as u64), &dir, &tx, &lax())
-            .await
-            .unwrap();
+        let p = download(
+            &offer(port, "f.bin", data.len() as u64),
+            &dir,
+            &tx,
+            &lax(),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), data);
         assert_eq!(
             *rx.borrow(),
@@ -469,7 +625,7 @@ mod tests {
         let dir = tmpdir("inc");
         let (tx, _rx) = watch::channel(Progress::default());
         assert!(
-            download(&offer(port, "x.bin", 100), &dir, &tx, &lax())
+            download(&offer(port, "x.bin", 100), &dir, &tx, &lax(), None)
                 .await
                 .is_err()
         );
@@ -490,10 +646,9 @@ mod tests {
         let dir = tmpdir("abort");
         let (tx, mut rx) = watch::channel(Progress::default());
         let d2 = dir.clone();
-        let h =
-            tokio::spawn(
-                async move { download(&offer(port, "a.bin", 5000), &d2, &tx, &lax()).await },
-            );
+        let h = tokio::spawn(async move {
+            download(&offer(port, "a.bin", 5000), &d2, &tx, &lax(), None).await
+        });
         while rx.borrow_and_update().received < 1000 {
             rx.changed().await.unwrap();
         }
@@ -592,7 +747,7 @@ mod tests {
         for ip in ["127.0.0.1", "10.0.0.5", "169.254.7.7", "192.168.1.1"] {
             let mut o = offer(port, "f.bin", 10);
             o.ip = ip.parse().unwrap();
-            let e = download(&o, &tmpdir("ssrf"), &tx, &DccLimits::default())
+            let e = download(&o, &tmpdir("ssrf"), &tx, &DccLimits::default(), None)
                 .await
                 .unwrap_err();
             assert!(e.to_string().contains("non-public"), "{ip}: {e:#}");
@@ -609,9 +764,15 @@ mod tests {
             max_file_size: 1000,
             ..Default::default()
         };
-        let e = download(&offer(1, "big.bin", 1001), &tmpdir("big"), &tx, &limits)
-            .await
-            .unwrap_err();
+        let e = download(
+            &offer(1, "big.bin", 1001),
+            &tmpdir("big"),
+            &tx,
+            &limits,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(e.to_string().contains("too large"), "{e:#}");
     }
 
@@ -647,7 +808,7 @@ mod tests {
             max_file_size: 10_000,
             ..Default::default()
         };
-        let e = download(&offer(port, "u.bin", 0), &dir, &tx, &limits)
+        let e = download(&offer(port, "u.bin", 0), &dir, &tx, &limits, None)
             .await
             .unwrap_err();
         assert!(e.to_string().contains("exceeds the limit"), "{e:#}");
@@ -656,7 +817,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stalled_transfer_times_out_and_cleans_up() {
+    async fn stalled_transfer_times_out_and_keeps_the_part_for_resume() {
         let port = sender(1000, true).await; // 1000 of 5000 bytes, then silence
         let (tx, _rx) = watch::channel(Progress::default());
         let dir = tmpdir("idle");
@@ -665,11 +826,15 @@ mod tests {
             idle_timeout: Duration::from_millis(400),
             ..Default::default()
         };
-        let e = download(&offer(port, "s.bin", 5000), &dir, &tx, &limits)
-            .await
-            .unwrap_err();
+        let o = offer(port, "s.bin", 5000);
+        let e = download(&o, &dir, &tx, &limits, None).await.unwrap_err();
         assert!(e.to_string().contains("stalled"), "{e:#}");
-        assert!(!dir.join("s.bin.part").exists());
+        assert!(!dir.join("s.bin").exists());
+        assert_eq!(
+            std::fs::metadata(dir.join("s.bin.part")).unwrap().len(),
+            1000
+        );
+        assert_eq!(find_resumable(&dir, &o), Some(1000));
     }
 
     #[tokio::test]
@@ -684,7 +849,7 @@ mod tests {
             ..Default::default()
         };
         let t = std::time::Instant::now();
-        let e = download(&o, &tmpdir("conn"), &tx, &limits)
+        let e = download(&o, &tmpdir("conn"), &tx, &limits, None)
             .await
             .unwrap_err();
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
@@ -709,7 +874,7 @@ mod tests {
         std::fs::write(dir.join("f (1).bin.part"), b"someone elses partial").unwrap();
         let (tx, _rx) = watch::channel(Progress::default());
         let port = sender(300, false).await;
-        let p = download(&offer(port, "f.bin", 300), &dir, &tx, &lax())
+        let p = download(&offer(port, "f.bin", 300), &dir, &tx, &lax(), None)
             .await
             .unwrap();
         assert_eq!(
@@ -726,7 +891,164 @@ mod tests {
         // two transfers of the same name at the same time get different files
         let (p1, p2) = (sender(100, false).await, sender(100, false).await);
         let (o1, o2, l) = (offer(p1, "g.bin", 100), offer(p2, "g.bin", 100), lax());
-        let (a, b) = tokio::join!(download(&o1, &dir, &tx, &l), download(&o2, &dir, &tx, &l));
+        let (a, b) = tokio::join!(
+            download(&o1, &dir, &tx, &l, None),
+            download(&o2, &dir, &tx, &l, None)
+        );
         assert_ne!(a.unwrap(), b.unwrap());
+    }
+
+    #[test]
+    fn accept_and_resume_messages() {
+        let o = DccSend {
+            filename: "my file.bin".into(),
+            ip: Ipv4Addr::UNSPECIFIED.into(),
+            port: 4000,
+            size: 9000,
+            token: None,
+        };
+        assert_eq!(
+            resume_request(&o, 1234),
+            "\x01DCC RESUME \"my file.bin\" 4000 1234\x01"
+        );
+        let p = DccSend {
+            filename: "a.bin".into(),
+            port: 0,
+            token: Some("77".into()),
+            ..o.clone()
+        };
+        assert_eq!(resume_request(&p, 5), "\x01DCC RESUME a.bin 0 5 77\x01");
+
+        let a = parse_dcc_accept("DCC ACCEPT \"my file.bin\" 4000 1234").unwrap();
+        assert_eq!(
+            (a.filename.as_str(), a.port, a.position, a.token.clone()),
+            ("my file.bin", 4000, 1234, None)
+        );
+        assert!(accept_matches(&a, &o, 1234));
+        assert!(!accept_matches(&a, &o, 1235), "other position");
+        let a = parse_dcc_accept("DCC accept a.bin 0 5 77").unwrap();
+        assert!(accept_matches(&a, &p, 5));
+        assert!(
+            !accept_matches(
+                &a,
+                &DccSend {
+                    token: Some("78".into()),
+                    ..p.clone()
+                },
+                5
+            ),
+            "other token"
+        );
+        assert!(parse_dcc_accept("DCC SEND a.bin 1 2 3").is_none());
+        assert!(parse_dcc_accept("DCC ACCEPT a.bin x 5").is_none());
+    }
+
+    #[tokio::test]
+    async fn resume_appends_to_the_partial_file() {
+        let dir = tmpdir("resume");
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join("r.bin.part"), &data[..4000]).unwrap();
+        let o = offer(0, "r.bin", 9000);
+        assert_eq!(find_resumable(&dir, &o), Some(4000));
+        // the sender continues at byte 4000
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let rest = data[4000..].to_vec();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            s.write_all(&rest).await.unwrap();
+            let mut acc = vec![];
+            let mut b = [0u8; 256];
+            while let Ok(n) = s.read(&mut b).await {
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&b[..n]);
+            }
+            // the last ACK counts the whole file, not only the resumed part
+            u32::from_be_bytes(acc[acc.len() - 4..].try_into().unwrap())
+        });
+        let o = offer(port, "r.bin", 9000);
+        let (tx, rx) = watch::channel(Progress::default());
+        let p = download(&o, &dir, &tx, &lax(), Some(4000)).await.unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), data);
+        assert_eq!(rx.borrow().received, 9000);
+        assert_eq!(srv.await.unwrap(), 9000);
+        assert!(!dir.join("r.bin.part").exists());
+    }
+
+    #[tokio::test]
+    async fn broken_connection_keeps_the_part_but_cancel_and_hard_errors_remove_it() {
+        let (tx, _rx) = watch::channel(Progress::default());
+        // 1) sender closes early: incomplete -> part is kept
+        let dir = tmpdir("keep");
+        let port = sender(2000, false).await;
+        let e = download(&offer(port, "k.bin", 5000), &dir, &tx, &lax(), None)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("incomplete"), "{e:#}");
+        assert_eq!(
+            std::fs::metadata(dir.join("k.bin.part")).unwrap().len(),
+            2000
+        );
+        // 2) nothing received at all: nothing to resume -> removed
+        let dir2 = tmpdir("keep0");
+        let port = sender(0, false).await;
+        assert!(
+            download(&offer(port, "z.bin", 5000), &dir2, &tx, &lax(), None)
+                .await
+                .is_err()
+        );
+        assert!(!dir2.join("z.bin.part").exists());
+        // 3) cancel (task aborted) while data flows slowly: part removed
+        let dir3 = tmpdir("cancel");
+        let port = sender(1000, true).await;
+        let (d3, t3) = (dir3.clone(), tx.clone());
+        let task = tokio::spawn(async move {
+            let (o, l) = (offer(port, "c.bin", 5000), lax());
+            download(&o, &d3, &t3, &l, None).await
+        });
+        for _ in 0..50 {
+            if dir3.join("c.bin.part").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort();
+        let _ = task.await;
+        assert!(
+            !dir3.join("c.bin.part").exists(),
+            "cancelled download leaves no part file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_part_file_in_use_is_not_resumable() {
+        let dir = tmpdir("inuse");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("u.bin.part"), vec![1u8; 100]).unwrap();
+        let o = offer(1, "u.bin", 1000);
+        assert_eq!(find_resumable(&dir, &o), Some(100));
+        let claim = PartClaim::new(&dir.join("u.bin.part")).unwrap();
+        assert_eq!(
+            find_resumable(&dir, &o),
+            None,
+            "being written by another transfer"
+        );
+        assert!(open_resume(&dir, "u.bin", 100).await.is_err());
+        drop(claim);
+        assert_eq!(find_resumable(&dir, &o), Some(100));
+        // not resumable: unknown size, part not smaller than the file, final name taken, empty part
+        assert_eq!(find_resumable(&dir, &offer(1, "u.bin", 0)), None);
+        assert_eq!(find_resumable(&dir, &offer(1, "u.bin", 100)), None);
+        std::fs::write(dir.join("u.bin"), b"x").unwrap();
+        assert_eq!(find_resumable(&dir, &o), None);
+        std::fs::write(dir.join("e.bin.part"), b"").unwrap();
+        assert_eq!(find_resumable(&dir, &offer(1, "e.bin", 1000)), None);
+        // the partial file changed behind our back
+        std::fs::remove_file(dir.join("u.bin")).unwrap();
+        assert!(open_resume(&dir, "u.bin", 99).await.is_err());
     }
 }

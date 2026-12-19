@@ -56,6 +56,20 @@
             "reply": "channel"
           },
           "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        },
+        {
+          "name": "#flaky",
+          "search": {
+            "reply": "channel"
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        },
+        {
+          "name": "#noresume",
+          "search": {
+            "reply": "channel"
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
         }
       ]
     },
@@ -85,6 +99,7 @@
     "passive_ip": "127.0.0.1",
     "passive_ports": "47300-47310",
     "passive_accept_secs": 10,
-    "allow_private_dcc": true
+    "allow_private_dcc": true,
+    "resume_wait_secs": 3
   }
 }

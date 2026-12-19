@@ -122,7 +122,20 @@ pub async fn fetch_pack(
     let offer = wait_for_offer(&mut rx, bot, &me, offer_wait, notes).await?;
     tracing::info!(file = %offer.filename, size = offer.size, passive = offer.is_passive(), "DCC offer");
     crate::dcc::check_offer(&offer, limits)?;
-    ensure_free_space(dir, offer.size)?;
+    let existing = crate::dcc::find_resumable(dir, &offer);
+    ensure_free_space(dir, offer.size.saturating_sub(existing.unwrap_or(0)))?;
+    // Continue a left-over partial file if the bot agrees (DCC RESUME / ACCEPT); otherwise start over.
+    let mut resume = None;
+    if let (true, Some(pos)) = (limits.resume, existing) {
+        let req = crate::dcc::resume_request(&offer, pos);
+        h.send(Message::new("PRIVMSG", &[bot, &req])).await?;
+        if wait_for_accept(&mut rx, bot, &offer, pos, limits.resume_wait).await {
+            resume = Some(pos);
+        } else {
+            tracing::info!(file = %offer.filename, pos, "bot did not accept RESUME: downloading from the start");
+            let _ = std::fs::remove_file(dir.join(format!("{}.part", offer.filename)));
+        }
+    }
     if offer.is_passive() {
         // The bot cannot connect out (NAT/firewall): we listen and tell it where.
         let ip = passive.ip.context(
@@ -138,10 +151,42 @@ pub async fn fetch_pack(
             dir,
             progress,
             limits,
+            resume,
         )
         .await;
     }
-    download(&offer, dir, progress, limits).await
+    download(&offer, dir, progress, limits, resume).await
+}
+
+/// Wait for the bot's `DCC ACCEPT` matching our RESUME request; false on timeout or mismatch.
+async fn wait_for_accept(
+    rx: &mut broadcast::Receiver<Message>,
+    bot: &str,
+    offer: &DccSend,
+    pos: u64,
+    wait: Duration,
+) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        let m = match timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(m)) => m,
+            Ok(Err(RecvError::Lagged(_))) => continue,
+            _ => return false,
+        };
+        if (m.command != "PRIVMSG" && m.command != "NOTICE")
+            || !m.nick().is_some_and(|n| n.eq_ignore_ascii_case(bot))
+        {
+            continue;
+        }
+        let accepted = m
+            .params
+            .get(1)
+            .and_then(|t| ctcp_payload(t))
+            .and_then(crate::dcc::parse_dcc_accept);
+        if let Some(a) = accepted {
+            return crate::dcc::accept_matches(&a, offer, pos);
+        }
+    }
 }
 
 async fn wait_for_offer(
@@ -514,6 +559,7 @@ pub(crate) mod tests {
             &std::env::temp_dir().join("xh-pass-to"),
             &tx,
             &crate::dcc::DccLimits::default(),
+            None,
         )
         .await
         .unwrap_err();
@@ -668,6 +714,158 @@ pub(crate) mod tests {
         assert!(ensure_free_space(&dir.join("nope/deeper"), 1024).is_ok());
         let e = ensure_free_space(&dir, u64::MAX / 2).unwrap_err();
         assert!(e.to_string().contains("not enough free disk space"), "{e}");
+    }
+
+    /// Fake IRC server + bot offering `r.bin` (3000 bytes). With `accepts` it answers `DCC RESUME`
+    /// with `DCC ACCEPT` and then sends from that position; without it ignores RESUME and sends
+    /// everything (the listener is still open, like a real bot without resume support).
+    async fn resume_bot(accepts: bool, log: Arc<std::sync::Mutex<Vec<String>>>) -> (u16, Vec<u8>) {
+        let data: Vec<u8> = (0..3000u32).map(|i| (i % 249) as u8).collect();
+        let d2 = data.clone();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            let pos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            while let Some(line) = r.next_line().await.unwrap() {
+                if line.starts_with("NICK") {
+                    w.write_all(b":s 001 me :hi\r\n").await.unwrap();
+                } else if line == "JOIN #a" {
+                    w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
+                } else if line == "PRIVMSG Bot :xdcc send #1" {
+                    let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let dport = dl.local_addr().unwrap().port();
+                    let (d, p, lg) = (d2.clone(), Arc::clone(&pos), Arc::clone(&log));
+                    tokio::spawn(async move {
+                        let (mut s, _) = dl.accept().await.unwrap();
+                        let from = p.load(std::sync::atomic::Ordering::SeqCst);
+                        lg.lock().unwrap().push(format!("send from {from}"));
+                        s.write_all(&d[from..]).await.unwrap();
+                        let mut b = [0u8; 64];
+                        while tokio::io::AsyncReadExt::read(&mut s, &mut b)
+                            .await
+                            .unwrap_or(0)
+                            > 0
+                        {}
+                    });
+                    let offer = format!(
+                        ":Bot!b@h PRIVMSG me :\x01DCC SEND r.bin 2130706433 {dport} 3000\x01\r\n"
+                    );
+                    w.write_all(offer.as_bytes()).await.unwrap();
+                } else if let Some(rest) = line.strip_prefix("PRIVMSG Bot :\x01DCC RESUME ") {
+                    log.lock()
+                        .unwrap()
+                        .push(format!("resume {}", rest.trim_end_matches('\x01')));
+                    if accepts {
+                        let f: Vec<&str> = rest.trim_end_matches('\x01').split(' ').collect();
+                        pos.store(f[2].parse().unwrap(), std::sync::atomic::Ordering::SeqCst);
+                        let acc = format!(
+                            ":Bot!b@h PRIVMSG me :\x01DCC ACCEPT {} {} {}\x01\r\n",
+                            f[0], f[1], f[2]
+                        );
+                        w.write_all(acc.as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+        (port, data)
+    }
+
+    fn resume_opts(wait_ms: u64) -> DccOpts {
+        let mut o = no_passive();
+        o.limits.resume_wait = Duration::from_millis(wait_ms);
+        o
+    }
+
+    async fn fetch_r(port: u16, dir: &Path, opts: &DccOpts) -> Result<PathBuf> {
+        let hub = Hub::start(&[server_json(port, "me", &["#a"])], &no_accounts());
+        let (tx, _rx) = watch::channel(Progress::default());
+        let (ntx, _nrx) = mpsc::unbounded_channel();
+        fetch_pack(
+            hub.get("t").unwrap(),
+            "Bot",
+            1,
+            dir,
+            Duration::from_secs(10),
+            &tx,
+            &ntx,
+            opts,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn retry_resumes_a_left_over_part_when_the_bot_accepts() {
+        let log: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let (port, data) = resume_bot(true, Arc::clone(&log)).await;
+        let dir = std::env::temp_dir().join(format!("xh-resume-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("r.bin.part"), &data[..1200]).unwrap(); // left over from a broken transfer
+        let p = fetch_r(port, &dir, &resume_opts(2000)).await.unwrap();
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            data,
+            "file is complete and correct"
+        );
+        assert_eq!(p.file_name().unwrap(), "r.bin", "no 'r (1).bin' copy");
+        let l = log.lock().unwrap().clone();
+        assert!(
+            l[0].starts_with("resume r.bin ") && l[0].ends_with(" 1200"),
+            "{l:?}"
+        );
+        assert_eq!(l[1], "send from 1200", "{l:?}");
+        assert!(!dir.join("r.bin.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bot_without_resume_support_falls_back_to_a_full_download() {
+        let log: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let (port, data) = resume_bot(false, Arc::clone(&log)).await;
+        let dir = std::env::temp_dir().join(format!("xh-resume-no-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("r.bin.part"), vec![0xEEu8; 1200]).unwrap(); // garbage on purpose
+        let t = std::time::Instant::now();
+        let p = fetch_r(port, &dir, &resume_opts(500)).await.unwrap();
+        assert!(
+            t.elapsed() >= Duration::from_millis(500),
+            "waited for the ACCEPT"
+        );
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            data,
+            "downloaded from the start, old part not mixed in"
+        );
+        assert_eq!(p.file_name().unwrap(), "r.bin");
+        assert_eq!(log.lock().unwrap().last().unwrap(), "send from 0");
+        assert!(!dir.join("r.bin.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_can_be_switched_off() {
+        let log: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let (port, data) = resume_bot(true, Arc::clone(&log)).await;
+        let dir = std::env::temp_dir().join(format!("xh-resume-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("r.bin.part"), &data[..1200]).unwrap();
+        let mut o = resume_opts(2000);
+        o.limits.resume = false;
+        let p = fetch_r(port, &dir, &o).await.unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), data);
+        assert!(
+            log.lock().unwrap().iter().all(|l| !l.starts_with("resume")),
+            "no RESUME sent"
+        );
+        // the old part stays untouched (a new file name was used), it is cleaned up by retention
+        assert_eq!(p.file_name().unwrap(), "r (1).bin");
+        assert_eq!(std::fs::read(dir.join("r.bin.part")).unwrap(), data[..1200]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Needs the local testbed on :6667 (`cargo test -- --ignored --test-threads=1`):

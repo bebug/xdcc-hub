@@ -51,6 +51,11 @@ authentication: do not expose it to the network unprotected.
   a stalled transfer is aborted), `max_parallel_downloads` (8, further requests get HTTP 429). A download
   never overwrites an existing file: a name clash becomes `name (1).ext`; files that cannot fit on the
   disk (keeping a reserve) are refused.
+- `download` resume: `resume` (default true) and `resume_wait_secs` (10). When a transfer breaks (connection
+  reset, stall, incomplete), the partial `name.part` is kept; pressing Retry asks the bot with `DCC RESUME`
+  and continues at that byte. A bot that does not answer within `resume_wait_secs` gets a normal full
+  download instead (the old partial file is discarded). Cancel and hard errors (size limit) delete the
+  partial file. Partial files older than `retention_secs` are removed by the cleanup job.
 - `download`: `retention_secs` (default 3600: a background job deletes files in `download_dir` that are
   older than this; 0 = keep forever. Treat `download_dir` as an app-owned cache: it only removes regular,
   non-hidden files directly in it, never sub-directories or symlinks; the UI shows "File removed (expired)"),
