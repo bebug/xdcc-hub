@@ -1,11 +1,14 @@
 //! Live search: send the query to every configured channel and collect bot replies until a timeout.
 
+use crate::accounts::AccountStore;
+use crate::auth::authenticate;
 use crate::client::Client;
 use crate::config::Server;
 use crate::irc::Message;
 use crate::search::{ResultParser, SearchResult, dedupe, render_command};
 use anyhow::Result;
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
@@ -17,10 +20,12 @@ pub async fn search_server(
     server: &Server,
     query: &str,
     reply_window: Duration,
+    accounts: &Mutex<AccountStore>,
 ) -> Result<Vec<SearchResult>> {
     let spec = server.to_spec();
     let addr = spec.addr.clone();
     let mut c = Client::connect(&addr, &spec.nicks).await?;
+    authenticate(&mut c, &server.id, &server.auth, accounts).await?;
     let mut parsers = Vec::new();
     for ch in &server.channels {
         c.join(&ch.name).await?;
@@ -85,13 +90,15 @@ pub async fn search_all(
     servers: &[Server],
     query: &str,
     reply_window: Duration,
+    accounts: &Arc<Mutex<AccountStore>>,
 ) -> Vec<SearchResult> {
     let mut set = JoinSet::new();
     for s in servers {
         let s = s.clone();
         let q = query.to_string();
+        let accounts = Arc::clone(accounts);
         set.spawn(async move {
-            let r = search_server(&s, &q, reply_window).await;
+            let r = search_server(&s, &q, reply_window, &accounts).await;
             (s.id, r)
         });
     }
@@ -109,6 +116,10 @@ pub async fn search_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_accounts() -> Mutex<AccountStore> {
+        Mutex::new(AccountStore::open("/nonexistent/accounts.json").unwrap())
+    }
     use crate::config::Config;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
@@ -146,9 +157,14 @@ mod tests {
             }
         });
         let c = cfg(port, "me");
-        let r = search_server(&c.servers[0], "x", Duration::from_millis(300))
-            .await
-            .unwrap();
+        let r = search_server(
+            &c.servers[0],
+            "x",
+            Duration::from_millis(300),
+            &no_accounts(),
+        )
+        .await
+        .unwrap();
         assert_eq!(r.len(), 2);
         assert_eq!(r[1].name, "two.mkv");
         assert_eq!(r[0].bot, "Bot");
@@ -165,7 +181,13 @@ mod tests {
             {"name":"#music","search":{"command":"@find {query}","reply":"channel"},
              "result_pattern":"xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"}]}]}"##;
         let c = Config::parse(json).unwrap();
-        let r = search_all(&c.servers, "big", Duration::from_secs(3)).await;
+        let r = search_all(
+            &c.servers,
+            "big",
+            Duration::from_secs(3),
+            &Arc::new(no_accounts()),
+        )
+        .await;
         assert!(r.iter().any(|x| x.channel == "#movies"), "{r:?}");
         assert!(r.iter().any(|x| x.channel == "#music"), "{r:?}");
     }

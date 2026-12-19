@@ -317,7 +317,7 @@ mod tests {
         let addr = "127.0.0.1:6668";
 
         let store = Mutex::new(AccountStore::open(&path).unwrap());
-        let mut c = Client::connect(addr, &[nick.clone()]).await.unwrap();
+        let mut c = Client::connect(addr, std::slice::from_ref(&nick)).await.unwrap();
         let r = authenticate(&mut c, "live", &auth, &store).await;
         assert_eq!(r.unwrap(), AuthState::Registered);
         drop(c);

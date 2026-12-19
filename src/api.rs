@@ -1,5 +1,6 @@
 //! axum REST API.
 
+use crate::accounts::AccountStore;
 use crate::config::Config;
 use crate::dcc::Progress;
 use crate::livesearch::search_all;
@@ -51,6 +52,16 @@ pub struct AppState {
     next_id: Arc<AtomicU64>,
     aborts: Arc<Mutex<BTreeMap<u64, tokio::task::AbortHandle>>>,
     pub events: broadcast::Sender<DownloadInfo>,
+    pub accounts: Arc<Mutex<AccountStore>>,
+}
+
+/// `accounts.json` path: `XDCC_HUB_ACCOUNTS` or `./accounts.json`. A broken file makes startup
+/// fail loudly instead of being overwritten (it may hold the only copy of a password).
+fn open_accounts() -> AccountStore {
+    let path = std::env::var("XDCC_HUB_ACCOUNTS").unwrap_or_else(|_| "accounts.json".into());
+    AccountStore::open(&path).unwrap_or_else(|e| {
+        panic!("cannot read {path}: {e:#} (fix or remove the file)");
+    })
 }
 
 impl AppState {
@@ -63,6 +74,7 @@ impl AppState {
             next_id: Arc::new(AtomicU64::new(1)),
             aborts: Arc::default(),
             events: broadcast::channel(256).0,
+            accounts: Arc::new(Mutex::new(open_accounts())),
         }
     }
 
@@ -97,10 +109,10 @@ impl AppState {
             let (tx, mut rx) = watch::channel(Progress::default());
             let dir = std::path::PathBuf::from(&st.cfg.download_dir);
             let offer_wait = st.offer_wait;
-            let fetch =
-                tokio::spawn(
-                    async move { fetch_pack(&srv, &bot, pack, &dir, offer_wait, &tx).await },
-                );
+            let accounts = Arc::clone(&st.accounts);
+            let fetch = tokio::spawn(async move {
+                fetch_pack(&srv, &bot, pack, &dir, offer_wait, &tx, &accounts).await
+            });
             st.aborts.lock().unwrap().insert(id, fetch.abort_handle());
             while rx.changed().await.is_ok() {
                 let p = *rx.borrow_and_update();
@@ -191,7 +203,7 @@ async fn search(
     if q.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "missing query parameter q"));
     }
-    let results = search_all(&st.cfg.servers, &q, st.search_window).await;
+    let results = search_all(&st.cfg.servers, &q, st.search_window, &st.accounts).await;
     Ok(Json(SearchResponse { query: q, results }))
 }
 

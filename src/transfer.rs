@@ -1,11 +1,14 @@
 //! Request a pack from a bot over IRC and download it via DCC.
 
+use crate::accounts::AccountStore;
+use crate::auth::authenticate;
 use crate::client::Client;
 use crate::config::Server;
 use crate::dcc::{DccSend, Progress, ctcp_payload, download, parse_dcc_send};
 use crate::irc::Message;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
@@ -19,9 +22,11 @@ pub async fn fetch_pack(
     dir: &Path,
     offer_wait: Duration,
     progress: &watch::Sender<Progress>,
+    accounts: &Mutex<AccountStore>,
 ) -> Result<PathBuf> {
     let spec = server.to_spec();
     let mut c = Client::connect(&spec.addr, &spec.nicks).await?;
+    authenticate(&mut c, &server.id, &server.auth, accounts).await?;
     for ch in &server.channels {
         c.join(&ch.name).await?;
     }
@@ -81,6 +86,7 @@ mod tests {
             &dir,
             Duration::from_secs(10),
             &tx,
+            &Mutex::new(AccountStore::open("/nonexistent/accounts.json").unwrap()),
         )
         .await
         .unwrap();
