@@ -1,0 +1,15 @@
+[package]
+name = "xdcc-hub"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-util = "0.7.20"
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"

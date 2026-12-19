@@ -1,0 +1,5 @@
+/target
+/downloads
+config.json
+.env
+accounts.json
