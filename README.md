@@ -34,7 +34,8 @@ authentication: do not expose it to the network unprotected.
   (`channel` | `notice` | `private`) and `result_pattern` (a regex with the groups `pack`, `size`, `name`).
   Optional per channel: `search.match_query` (keep only results containing all query words; off by default).
 - `search`: `first_wait_ms`, `idle_ms`, `max_ms`, `max_queued` (live search timing and queue limit;
-  the search after the `max_queued`-th is refused immediately with HTTP 429).
+  the search after the `max_queued`-th is refused immediately with HTTP 429) and `max_results`
+  (results kept per search, default 500; the UI shows a notice when the cap is hit).
 - `download`: `offer_wait_ms` (default 30 min, for bot queues), `passive_ip` and `passive_ports`
   (for passive/reverse DCC: your public IPv4; forward the ports on your router).
 

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseSearchEvent, applySearchEvent, pickSearch, failureText, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel, pct, formatBytes, parseDownloadEvent, applyEvent, newestFirst } from './format.js';
+import { textFilter, parseSearchEvent, applySearchEvent, pickSearch, failureText, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel, pct, formatBytes, parseDownloadEvent, applyEvent, newestFirst } from './format.js';
 
 describe('pct', () => {
   it('computes percent', () => expect(pct({ received: 1, total: 4 })).toBe(25));
@@ -175,5 +175,32 @@ describe('live search', () => {
     expect(pickSearch(s, null).id).toBe(2);
     expect(pickSearch(s, 99).id).toBe(2);
     expect(pickSearch({}, null)).toBeNull();
+  });
+});
+
+describe('text filter', () => {
+  const r = (name, bot = 'Bot', channel = '#a', server = 'local') => ({ name, bot, channel, server, pack: 1, size: '1MB' });
+  const list = [r('Big.Buck.Bunny.2008.mkv', 'MovieBot', '#movies'), r('Sintel.2010.mkv', 'MovieBot', '#movies'), r('Big.Band.mp3', 'MusicBot', '#music')];
+
+  it('empty filter keeps everything (same list)', () => {
+    expect(textFilter(list, '')).toBe(list);
+    expect(textFilter(list, '   ')).toBe(list);
+    expect(textFilter(list, undefined)).toBe(list);
+  });
+  it('all words must match, case-insensitive, . _ - count as spaces', () => {
+    expect(textFilter(list, 'big').map((x) => x.name)).toEqual(['Big.Buck.Bunny.2008.mkv', 'Big.Band.mp3']);
+    expect(textFilter(list, 'BIG buck')).toHaveLength(1);
+    expect(textFilter(list, 'buck.bunny')).toHaveLength(1);
+    expect(textFilter(list, 'zzz')).toHaveLength(0);
+  });
+  it('also matches bot and channel', () => {
+    expect(textFilter(list, 'musicbot')).toHaveLength(1);
+    expect(textFilter(list, '#movies')).toHaveLength(2);
+    expect(textFilter(list, 'movies 2010')).toHaveLength(1);
+  });
+  it('truncated flag sticks once set', () => {
+    let s = applySearchEvent({}, { id: 1, query: 'q', state: 'running', added: [], errors: [], truncated: true });
+    s = applySearchEvent(s, { id: 1, query: 'q', state: 'done', added: [], errors: [] });
+    expect(s[1].truncated).toBe(true);
   });
 });

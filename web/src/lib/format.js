@@ -76,6 +76,20 @@ export function filterSort(results, active, sort) {
 }
 
 /**
+ * Text filter over name, bot, channel and server: every word of `text` must occur
+ * (case-insensitive; `.`, `_`, `-` count as spaces). Empty text = no filtering.
+ */
+export function textFilter(results, text) {
+  const norm = (s) => String(s).toLowerCase().replace(/[._-]/g, ' ');
+  const words = norm(text ?? '').split(/\s+/).filter(Boolean);
+  if (!words.length) return results;
+  return results.filter((h) => {
+    const hay = norm(`${h.name} ${h.bot} ${h.channel} ${h.server}`);
+    return words.every((w) => hay.includes(w));
+  });
+}
+
+/**
  * Speed (B/s, exponentially smoothed) from two progress samples.
  * prev: {t, received, speed} | undefined; returns the new sample.
  */
@@ -186,7 +200,14 @@ export function applySearchEvent(store, ev) {
   });
   return {
     ...store,
-    [ev.id]: { ...cur, query: ev.query, state: ev.state, errors: ev.errors ?? [], results: [...cur.results, ...fresh] }
+    [ev.id]: {
+      ...cur,
+      query: ev.query,
+      state: ev.state,
+      errors: ev.errors ?? [],
+      truncated: Boolean(ev.truncated || cur.truncated),
+      results: [...cur.results, ...fresh]
+    }
   };
 }
 

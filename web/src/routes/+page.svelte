@@ -2,12 +2,13 @@
   import { onMount } from 'svelte';
   import { clientId, withClient } from '../lib/client.js';
   import { fly } from 'svelte/transition';
-  import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, chipKey, chipCounts, filterSort, sample, etaSeconds, formatEta, formatBytes, statusClass, parseSearchEvent, applySearchEvent, pickSearch, failureText, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel } from '../lib/format.js';
+  import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, chipKey, chipCounts, filterSort, sample, etaSeconds, formatEta, formatBytes, statusClass, textFilter, parseSearchEvent, applySearchEvent, pickSearch, failureText, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel } from '../lib/format.js';
 
   let active = $state(new Set());
   let sort = $state('name');
   const chips = $derived(chipCounts(results));
-  const visible = $derived(filterSort(results, active, sort));
+  let filterText = $state('');
+  const visible = $derived(filterSort(textFilter(results, filterText), active, sort));
 
   function toggleChip(key) {
     const s = new Set(active);
@@ -52,6 +53,7 @@
       searchMap = applySearchEvent(searchMap, { id: info.id, query: info.query, state: info.state, added: [], errors: [] });
       currentId = info.id;
       active = new Set();
+      filterText = '';
     } catch (err) {
       error = String(err);
     } finally {
@@ -150,7 +152,9 @@
       <input id="q" type="search" bind:value={q} bind:this={qEl} placeholder="Search…  ( / )" />
       <button type="submit" class="primary" disabled={searching}>{searching ? 'searching…' : 'Search'}</button>
     </form>
-    <button type="button" class="icon" onclick={toggleTheme} aria-label="Switch color scheme" title="Switch color scheme">◐</button>
+    <button type="button" class="icon" onclick={toggleTheme} aria-label="Switch color scheme" title="Switch color scheme">
+      <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"></circle><path d="M8 1.5a6.5 6.5 0 0 1 0 13z" fill="currentColor"></path></svg>
+    </button>
   </div>
   <section class="conn" aria-label="Connections" data-level={conn}>
     {#if !Object.keys(servers).length}
@@ -203,6 +207,11 @@
           </button>
         {/each}
       </div>
+      <label class="filter">
+        <span class="sr">Filter results</span>
+        <input type="search" bind:value={filterText} placeholder="Filter results…" aria-label="Filter results" />
+      </label>
+      <span class="shown" aria-live="polite">Showing {visible.length} of {results.length}</span>
       <label class="sort">Sort by
         <select bind:value={sort}>
           <option value="name">Name</option>
@@ -210,6 +219,11 @@
         </select>
       </label>
     </div>
+    {#if current?.truncated}
+      <p class="notices">Only the first {results.length} results are kept – refine your search to see the rest.</p>
+    {/if}
+    {#if !visible.length}<p class="empty">No results match the filter.</p>{/if}
+    <div class="scroll" tabindex="0" role="region" aria-label="Results list (scrollable)">
     <table>
       <caption>Search results</caption>
       <thead>
@@ -232,6 +246,7 @@
         {/each}
       </tbody>
     </table>
+    </div>
   {/if}
 
   {#if Object.keys(downloads).length}
@@ -287,7 +302,12 @@
   table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
   caption { text-align: left; font-weight: bold; color: var(--muted); padding-bottom: 0.4rem; }
   th, td { text-align: left; padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-weight: 600; }
+  th { color: var(--muted); font-weight: 600; position: sticky; top: 0; z-index: 1; background: var(--card); box-shadow: 0 1px 0 var(--border); }
+  .scroll { max-height: min(60vh, 32rem); overflow: auto; margin-top: 1rem; border: 1px solid var(--border); border-radius: var(--radius); }
+  .scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .scroll table { margin-top: 0; }
+  .filter input { min-width: 12rem; }
+  .shown { color: var(--muted); font-size: 0.85rem; }
   .dl { margin: 0.5rem 0; padding: 0.6rem 0.9rem; background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: var(--radius); }
   .dl.ok { border-left-color: var(--ok); }
   .dl.err { border-left-color: var(--err); }
