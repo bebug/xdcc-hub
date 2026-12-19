@@ -32,7 +32,7 @@ export function applyEvent(store, d) {
 }
 export const newestFirst = (store) => Object.values(store).sort((a, b) => b.id - a.id);
 
-/** "24.0MB" / "1.5G" / "700 KB" -> Bytes (Faktor 1024); NaN wenn nicht parsbar. */
+/** "24.0MB" / "1.5G" / "700 KB" -> bytes (factor 1024); NaN if not parsable. */
 export function parseSize(s) {
   const m = /^\s*([\d.]+)\s*([KMGT]?)i?B?\s*$/i.exec(String(s ?? ''));
   if (!m) return NaN;
