@@ -1,10 +1,18 @@
-//! Per-server supervisor: connect, join, forward messages; reconnect with backoff.
+//! Persistent connection per IRC server: connect, authenticate, join, keep alive, reconnect with
+//! backoff. Everyone else talks to it through a [`ServerHandle`] (send commands, subscribe to
+//! incoming messages, watch status).
 
+use crate::accounts::AccountStore;
+use crate::auth::authenticate;
 use crate::backoff::Backoff;
 use crate::client::Client;
+use crate::config::Server;
 use crate::irc::Message;
+use crate::status::{ChanState, ConnState, ServerStatus};
+use anyhow::{Result, bail};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, watch};
 
 #[derive(Debug, Clone)]
 pub struct ServerSpec {
@@ -15,53 +23,184 @@ pub struct ServerSpec {
     pub backoff_max: Duration,
 }
 
-/// Runs forever (until the receiver is dropped). Every message from the server is forwarded to `tx`.
-pub async fn run(spec: ServerSpec, tx: mpsc::Sender<Message>) {
+struct AbortOnDrop(tokio::task::AbortHandle);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Cheap to clone. The connection task stops when the last handle is dropped.
+#[derive(Clone)]
+pub struct ServerHandle {
+    pub id: String,
+    cmd_tx: mpsc::Sender<Message>,
+    events: broadcast::Sender<Message>,
+    status: watch::Receiver<ServerStatus>,
+    _guard: Arc<AbortOnDrop>,
+}
+
+impl ServerHandle {
+    pub fn status(&self) -> ServerStatus {
+        self.status.borrow().clone()
+    }
+
+    pub fn watch_status(&self) -> watch::Receiver<ServerStatus> {
+        self.status.clone()
+    }
+
+    /// All messages the server sends us (call BEFORE sending the command you expect answers to).
+    pub fn subscribe(&self) -> broadcast::Receiver<Message> {
+        self.events.subscribe()
+    }
+
+    /// Queue a message; fails fast if we are not connected (no stale commands after reconnect).
+    pub async fn send(&self, m: Message) -> Result<()> {
+        if self.status.borrow().state != ConnState::Connected {
+            bail!("server '{}' is not connected", self.id);
+        }
+        self.cmd_tx
+            .send(m)
+            .await
+            .map_err(|_| anyhow::anyhow!("connection task of '{}' has stopped", self.id))
+    }
+
+    /// Wait until connected and no channel is `Pending` (or `timeout`); returns the status then.
+    pub async fn wait_settled(&self, timeout: Duration) -> ServerStatus {
+        let mut rx = self.status.clone();
+        let settled = |s: &ServerStatus| {
+            s.state == ConnState::Connected
+                && s.channels.iter().all(|c| c.state != ChanState::Pending)
+        };
+        let _ = tokio::time::timeout(timeout, async {
+            while !settled(&rx.borrow_and_update()) {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        let s = rx.borrow().clone();
+        s
+    }
+}
+
+/// Start the connection task for `server`.
+pub fn spawn(server: Server, accounts: Arc<Mutex<AccountStore>>) -> ServerHandle {
+    let (cmd_tx, cmd_rx) = mpsc::channel(64);
+    let (events, _) = broadcast::channel(2048);
+    let (status_tx, status_rx) = watch::channel(ServerStatus::new(
+        &server.id,
+        server.channels.iter().map(|c| c.name.clone()),
+    ));
+    let id = server.id.clone();
+    let task = tokio::spawn(run(server, accounts, cmd_rx, events.clone(), status_tx));
+    ServerHandle {
+        id,
+        cmd_tx,
+        events,
+        status: status_rx,
+        _guard: Arc::new(AbortOnDrop(task.abort_handle())),
+    }
+}
+
+async fn run(
+    server: Server,
+    accounts: Arc<Mutex<AccountStore>>,
+    mut cmd_rx: mpsc::Receiver<Message>,
+    events: broadcast::Sender<Message>,
+    status: watch::Sender<ServerStatus>,
+) {
+    let spec = server.to_spec();
     let mut backoff = Backoff::new(spec.backoff_base, spec.backoff_max);
     loop {
-        match session(&spec, &tx, &mut backoff).await {
-            Ok(()) => tracing::warn!(addr = %spec.addr, "connection closed"),
-            Err(e) => tracing::warn!(addr = %spec.addr, "session error: {e:#}"),
-        }
-        if tx.is_closed() {
-            return;
-        }
+        status.send_modify(|s| s.begin_connect());
+        let r = session(
+            &server,
+            &spec,
+            &accounts,
+            &mut cmd_rx,
+            &events,
+            &status,
+            &mut backoff,
+        )
+        .await;
+        let why = match r {
+            Ok(()) => "connection closed by server".to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        tracing::warn!(server = %server.id, "disconnected: {why}");
+        status.send_modify(|s| s.set_disconnected(why));
         tokio::time::sleep(backoff.next_delay()).await;
     }
 }
 
 async fn session(
+    server: &Server,
     spec: &ServerSpec,
-    tx: &mpsc::Sender<Message>,
+    accounts: &Mutex<AccountStore>,
+    cmd_rx: &mut mpsc::Receiver<Message>,
+    events: &broadcast::Sender<Message>,
+    status: &watch::Sender<ServerStatus>,
     backoff: &mut Backoff,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let mut c = Client::connect(&spec.addr, &spec.nicks).await?;
+    authenticate(&mut c, &server.id, &server.auth, accounts).await?;
     backoff.reset();
+    while cmd_rx.try_recv().is_ok() {} // drop commands queued for the previous connection
+    status.send_modify(|s| s.set_connected());
     for ch in &spec.channels {
         c.join(ch).await?;
     }
-    while let Some(m) = c.next_message().await? {
-        if tx.send(m).await.is_err() {
-            return Ok(());
+    let me = c.nick.clone();
+    loop {
+        tokio::select! {
+            m = c.next_message() => {
+                let Some(m) = m? else { return Ok(()) };
+                status.send_if_modified(|s| s.apply(&me, &m));
+                let _ = events.send(m); // no subscribers is fine
+            }
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { return Ok(()) };
+                c.send(&cmd).await?;
+            }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::config::Config;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
-    /// Fake server that welcomes, then drops the connection; the supervisor must reconnect and rejoin.
+    pub(crate) fn server_json(port: u16, nick: &str, channels: &[&str]) -> Server {
+        let chans: Vec<String> = channels
+            .iter()
+            .map(|c| format!(r##"{{"name":"{c}","search":{{"command":"@find {{query}}","reply":"channel"}},"result_pattern":"xdcc send #(?P<pack>\\d+) (?P<size>\\S+) (?P<name>.+)"}}"##))
+            .collect();
+        let json = format!(
+            r#"{{"download_dir":"d","servers":[{{"id":"t","host":"127.0.0.1","port":{port},"nick":"{nick}","channels":[{}]}}]}}"#,
+            chans.join(",")
+        );
+        Config::parse(&json).unwrap().servers.remove(0)
+    }
+
+    pub(crate) fn no_accounts() -> Arc<Mutex<AccountStore>> {
+        Arc::new(Mutex::new(
+            AccountStore::open("/nonexistent/accounts.json").unwrap(),
+        ))
+    }
+
+    /// Fake server: welcome, accept JOIN #a, then drop the first connection; the second one is
+    /// kept open. The status must go Connected/Joined -> Disconnected -> Connected/Joined.
     #[tokio::test]
-    async fn reconnects_and_rejoins() {
+    async fn reconnects_rejoins_and_reports_status() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap().to_string();
-        let srv = tokio::spawn(async move {
-            let mut joins = 0;
-            while joins < 2 {
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for round in 0..2 {
                 let (s, _) = l.accept().await.unwrap();
                 let (r, mut w) = s.into_split();
                 let mut r = BufReader::new(r).lines();
@@ -69,28 +208,52 @@ mod tests {
                     if line.starts_with("NICK") {
                         w.write_all(b":s 001 n :hi\r\n").await.unwrap();
                     } else if line == "JOIN #a" {
-                        joins += 1;
-                        break; // drop connection
+                        w.write_all(b":n!u@h JOIN #a\r\n").await.unwrap();
+                        if round == 0 {
+                            break; // drop connection
+                        }
                     }
                 }
+                if round == 1 {
+                    std::future::pending::<()>().await;
+                }
             }
-            joins
         });
-        let (tx, _rx) = mpsc::channel(16);
-        let spec = ServerSpec {
-            addr,
-            nicks: vec!["n".into()],
-            channels: vec!["#a".into()],
-            backoff_base: Duration::from_millis(10),
-            backoff_max: Duration::from_millis(50),
-        };
-        let h = tokio::spawn(run(spec, tx));
-        let joins = tokio::time::timeout(Duration::from_secs(5), srv)
+        let h = spawn(server_json(port, "n", &["#a"]), no_accounts());
+        let mut rx = h.watch_status();
+        let mut saw_disconnect = false;
+        let ok = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                {
+                    let s = rx.borrow_and_update();
+                    if s.state == ConnState::Disconnected {
+                        saw_disconnect = true;
+                        assert!(s.error.is_some());
+                    }
+                    if saw_disconnect
+                        && s.state == ConnState::Connected
+                        && s.channels[0].state == ChanState::Joined
+                    {
+                        assert_eq!(s.reconnects, 1);
+                        return;
+                    }
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await;
+        assert!(ok.is_ok(), "no reconnect: {:?}", h.status());
+    }
+
+    #[tokio::test]
+    async fn send_fails_fast_when_not_connected() {
+        // nothing listens on this port
+        let h = spawn(server_json(1, "n", &["#a"]), no_accounts());
+        let e = h
+            .send(Message::new("PRIVMSG", &["#a", "x"]))
             .await
-            .expect("no reconnect")
-            .unwrap();
-        assert_eq!(joins, 2);
-        h.abort();
+            .unwrap_err();
+        assert!(e.to_string().contains("not connected"));
     }
 
     fn spawn_ergo() -> std::process::Child {
@@ -104,43 +267,35 @@ mod tests {
             .expect("start ergo (testenv/ergo2)")
     }
 
-    /// Own ergo instance on :6668. Kill + restart it; the supervisor must rejoin.
-    /// Run with `cargo test -- --ignored`.
+    /// Own Ergo on :6668. Kill + restart it; status must show Disconnected, then Joined again.
+    /// Run with `cargo test -- --ignored --test-threads=1`.
     #[tokio::test]
     #[ignore]
     async fn live_reconnect_after_server_restart() {
         let mut ergo = spawn_ergo();
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let (tx, mut rx) = mpsc::channel(64);
-        let spec = ServerSpec {
-            addr: "127.0.0.1:6668".into(),
-            nicks: vec!["hubrecon".into()],
-            channels: vec!["#movies".into()],
-            backoff_base: Duration::from_millis(200),
-            backoff_max: Duration::from_secs(2),
-        };
-        let h = tokio::spawn(run(spec, tx));
-        async fn wait_join(rx: &mut mpsc::Receiver<Message>) -> bool {
-            tokio::time::timeout(Duration::from_secs(15), async {
-                while let Some(m) = rx.recv().await {
-                    if m.command == "JOIN" && m.params.iter().any(|p| p == "#movies") {
-                        return true;
-                    }
-                }
-                false
-            })
-            .await
-            .unwrap_or(false)
-        }
-        assert!(wait_join(&mut rx).await, "initial join");
+        let h = spawn(server_json(6668, "hubrecon", &["#movies"]), no_accounts());
+        let s = h.wait_settled(Duration::from_secs(10)).await;
+        assert_eq!(s.channels[0].state, ChanState::Joined, "initial: {s:?}");
         ergo.kill().unwrap();
         ergo.wait().unwrap();
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut rx = h.watch_status();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while rx.borrow_and_update().state != ConnState::Disconnected {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("never saw Disconnected");
         let mut ergo2 = spawn_ergo();
-        let rejoined = wait_join(&mut rx).await;
-        h.abort();
+        let s = h.wait_settled(Duration::from_secs(20)).await;
         ergo2.kill().unwrap();
         ergo2.wait().unwrap();
-        assert!(rejoined, "no rejoin after restart");
+        assert_eq!(
+            s.channels[0].state,
+            ChanState::Joined,
+            "after restart: {s:?}"
+        );
+        assert!(s.reconnects >= 1);
     }
 }
