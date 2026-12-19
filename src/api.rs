@@ -8,7 +8,7 @@ use crate::transfer::fetch_pack;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,7 @@ pub enum Status {
     Running,
     Done,
     Failed,
+    Cancelled,
 }
 
 /// State of one download, as exposed via REST and SSE.
@@ -48,6 +49,7 @@ pub struct AppState {
     pub offer_wait: Duration,
     downloads: Arc<Mutex<BTreeMap<u64, DownloadInfo>>>,
     next_id: Arc<AtomicU64>,
+    aborts: Arc<Mutex<BTreeMap<u64, tokio::task::AbortHandle>>>,
     pub events: broadcast::Sender<DownloadInfo>,
 }
 
@@ -59,6 +61,7 @@ impl AppState {
             offer_wait: Duration::from_secs(30),
             downloads: Arc::default(),
             next_id: Arc::new(AtomicU64::new(1)),
+            aborts: Arc::default(),
             events: broadcast::channel(256).0,
         }
     }
@@ -98,6 +101,7 @@ impl AppState {
                 tokio::spawn(
                     async move { fetch_pack(&srv, &bot, pack, &dir, offer_wait, &tx).await },
                 );
+            st.aborts.lock().unwrap().insert(id, fetch.abort_handle());
             while rx.changed().await.is_ok() {
                 let p = *rx.borrow_and_update();
                 st.update(id, |d| {
@@ -106,25 +110,49 @@ impl AppState {
                 });
             }
             let res = fetch.await;
-            st.update(id, |d| match res {
-                Ok(Ok(path)) => {
-                    d.status = Status::Done;
-                    d.file = Some(path.display().to_string());
-                    if d.total > 0 {
-                        d.received = d.total;
+            st.aborts.lock().unwrap().remove(&id);
+            st.update(id, |d| {
+                if d.status != Status::Running {
+                    return; // e.g. already cancelled
+                }
+                match res {
+                    Ok(Ok(path)) => {
+                        d.status = Status::Done;
+                        d.file = Some(path.display().to_string());
+                        if d.total > 0 {
+                            d.received = d.total;
+                        }
                     }
-                }
-                Ok(Err(e)) => {
-                    d.status = Status::Failed;
-                    d.error = Some(format!("{e:#}"));
-                }
-                Err(e) => {
-                    d.status = Status::Failed;
-                    d.error = Some(format!("task failed: {e}"));
+                    Ok(Err(e)) => {
+                        d.status = Status::Failed;
+                        d.error = Some(format!("{e:#}"));
+                    }
+                    Err(e) if e.is_cancelled() => d.status = Status::Cancelled,
+                    Err(e) => {
+                        d.status = Status::Failed;
+                        d.error = Some(format!("task failed: {e}"));
+                    }
                 }
             });
         });
         Some(info)
+    }
+
+    /// Cancel a running download. `Err(true)` = unknown id, `Err(false)` = not running.
+    fn cancel(&self, id: u64) -> Result<DownloadInfo, bool> {
+        {
+            let map = self.downloads.lock().unwrap();
+            match map.get(&id) {
+                None => return Err(true),
+                Some(d) if d.status != Status::Running => return Err(false),
+                Some(_) => {}
+            }
+        }
+        if let Some(h) = self.aborts.lock().unwrap().remove(&id) {
+            h.abort();
+        }
+        self.update(id, |d| d.status = Status::Cancelled);
+        Ok(self.downloads.lock().unwrap().get(&id).cloned().unwrap())
     }
 }
 
@@ -135,6 +163,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/downloads", get(list_downloads).post(create_download))
         .route("/api/downloads/{id}", get(get_download))
         .route("/api/downloads/{id}/file", get(download_file))
+        .route("/api/downloads/{id}/cancel", post(cancel_download))
         .route("/api/events", get(events))
         .with_state(state)
 }
@@ -228,6 +257,19 @@ async fn get_download(
         .cloned()
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn cancel_download(
+    State(st): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<DownloadInfo>, (StatusCode, &'static str)> {
+    st.cancel(id).map(Json).map_err(|unknown| {
+        if unknown {
+            (StatusCode::NOT_FOUND, "unknown download")
+        } else {
+            (StatusCode::CONFLICT, "download not running")
+        }
+    })
 }
 
 async fn download_file(
@@ -391,6 +433,49 @@ mod tests {
         let b = s.next().await.unwrap().unwrap();
         let b = String::from_utf8_lossy(&b).into_owned();
         assert!(b.contains(r#""received":50"#), "{b}");
+    }
+
+    #[tokio::test]
+    async fn cancel_endpoint() {
+        let st = empty_state();
+        let mk = |id, status| DownloadInfo {
+            id,
+            server: "s".into(),
+            bot: "b".into(),
+            pack: 1,
+            status,
+            received: 0,
+            total: 0,
+            file: None,
+            error: None,
+        };
+        {
+            let mut m = st.downloads.lock().unwrap();
+            m.insert(1, mk(1, Status::Running));
+            m.insert(2, mk(2, Status::Done));
+        }
+        let task = tokio::spawn(std::future::pending::<()>());
+        st.aborts.lock().unwrap().insert(1, task.abort_handle());
+        let mut ev = st.events.subscribe();
+        let u = |id: u64| format!("/api/downloads/{id}/cancel");
+        assert_eq!(
+            post_json(router(st.clone()), &u(9), "").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post_json(router(st.clone()), &u(2), "").await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            post_json(router(st.clone()), &u(1), "").await,
+            StatusCode::OK
+        );
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(ev.recv().await.unwrap().status, Status::Cancelled);
+        let (_, b) = get_req(router(st.clone()), "/api/downloads/1").await;
+        assert!(b.contains(r#""status":"cancelled""#), "{b}");
+        // second cancel: no longer running
+        assert_eq!(post_json(router(st), &u(1), "").await, StatusCode::CONFLICT);
     }
 
     #[tokio::test]
