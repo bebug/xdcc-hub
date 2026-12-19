@@ -5,6 +5,7 @@ mod backoff;
 mod client;
 mod config;
 mod dcc;
+mod files;
 mod irc;
 mod livesearch;
 mod search;
