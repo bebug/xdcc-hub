@@ -5,6 +5,8 @@ use crate::config::Config;
 use crate::dcc::Progress;
 use crate::livesearch::search_all;
 use crate::search::SearchResult;
+use crate::status::ServerStatus;
+use crate::supervisor::Hub;
 use crate::transfer::fetch_pack;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -52,7 +54,8 @@ pub struct AppState {
     next_id: Arc<AtomicU64>,
     aborts: Arc<Mutex<BTreeMap<u64, tokio::task::AbortHandle>>>,
     pub events: broadcast::Sender<DownloadInfo>,
-    pub accounts: Arc<Mutex<AccountStore>>,
+    pub hub: Hub,
+    status_events: broadcast::Sender<ServerStatus>,
 }
 
 /// `accounts.json` path: `XDCC_HUB_ACCOUNTS` or `./accounts.json`. A broken file makes startup
@@ -66,6 +69,20 @@ fn open_accounts() -> AccountStore {
 
 impl AppState {
     pub fn new(cfg: Config) -> Self {
+        let accounts = Arc::new(Mutex::new(open_accounts()));
+        let hub = Hub::start(&cfg.servers, &accounts);
+        let status_events = broadcast::channel(256).0;
+        for h in hub.handles() {
+            // forward every status change of this server to the SSE stream
+            let mut rx = h.watch_status();
+            let tx = status_events.clone();
+            tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let s = rx.borrow_and_update().clone();
+                    let _ = tx.send(s);
+                }
+            });
+        }
         Self {
             cfg: Arc::new(cfg),
             search_window: Duration::from_secs(4),
@@ -74,7 +91,8 @@ impl AppState {
             next_id: Arc::new(AtomicU64::new(1)),
             aborts: Arc::default(),
             events: broadcast::channel(256).0,
-            accounts: Arc::new(Mutex::new(open_accounts())),
+            hub,
+            status_events,
         }
     }
 
@@ -88,11 +106,12 @@ impl AppState {
     }
 
     fn start_download(&self, server: &str, bot: String, pack: u32) -> Option<DownloadInfo> {
-        let srv = self.cfg.servers.iter().find(|s| s.id == server)?.clone();
+        let handle = self.hub.get(server)?.clone();
+        let srv_id = server.to_string();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let info = DownloadInfo {
             id,
-            server: srv.id.clone(),
+            server: srv_id,
             bot: bot.clone(),
             pack,
             status: Status::Running,
@@ -109,9 +128,8 @@ impl AppState {
             let (tx, mut rx) = watch::channel(Progress::default());
             let dir = std::path::PathBuf::from(&st.cfg.download_dir);
             let offer_wait = st.offer_wait;
-            let accounts = Arc::clone(&st.accounts);
             let fetch = tokio::spawn(async move {
-                fetch_pack(&srv, &bot, pack, &dir, offer_wait, &tx, &accounts).await
+                fetch_pack(&handle, &bot, pack, &dir, offer_wait, &tx).await
             });
             st.aborts.lock().unwrap().insert(id, fetch.abort_handle());
             while rx.changed().await.is_ok() {
@@ -176,8 +194,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/downloads/{id}", get(get_download))
         .route("/api/downloads/{id}/file", get(download_file))
         .route("/api/downloads/{id}/cancel", post(cancel_download))
+        .route("/api/status", get(list_status))
         .route("/api/events", get(events))
         .with_state(state)
+}
+
+async fn list_status(State(st): State<AppState>) -> Json<Vec<ServerStatus>> {
+    Json(st.hub.statuses())
 }
 
 async fn health() -> &'static str {
@@ -203,8 +226,15 @@ async fn search(
     if q.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "missing query parameter q"));
     }
-    let results = search_all(&st.cfg.servers, &q, st.search_window, &st.accounts).await;
+    let results = search_all(&st.hub, &st.cfg.servers, &q, st.search_window).await;
     Ok(Json(SearchResponse { query: q, results }))
+}
+
+fn status_event(s: &ServerStatus) -> Result<Event, Infallible> {
+    Ok(Event::default()
+        .event("status")
+        .json_data(s)
+        .unwrap_or_else(|_| Event::default().comment("serialize error")))
 }
 
 fn to_event(d: &DownloadInfo) -> Result<Event, Infallible> {
@@ -214,15 +244,33 @@ fn to_event(d: &DownloadInfo) -> Result<Event, Infallible> {
         .unwrap_or_else(|_| Event::default().comment("serialize error")))
 }
 
-/// Server-sent events: one `download` event per state change (JSON `DownloadInfo`).
-/// Starts with a snapshot of all known downloads.
+/// Server-sent events: one `download` event per download change (JSON `DownloadInfo`) and one
+/// `status` event per connection/channel status change (JSON `ServerStatus`). Starts with a
+/// snapshot of both.
 async fn events(
     State(st): State<AppState>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     // Subscribe before taking the snapshot so no update is lost.
     let rx = st.events.subscribe();
+    let status_rx = st.status_events.subscribe();
     let snapshot: Vec<DownloadInfo> = st.downloads.lock().unwrap().values().cloned().collect();
-    let first = futures_util::stream::iter(snapshot.into_iter().map(|d| to_event(&d)));
+    let statuses = st.hub.statuses();
+    let first = futures_util::stream::iter(
+        statuses
+            .iter()
+            .map(status_event)
+            .chain(snapshot.iter().map(to_event))
+            .collect::<Vec<_>>(),
+    );
+    let status_live = futures_util::stream::unfold(status_rx, move |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(s) => return Some((status_event(&s), rx)),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
     let live = futures_util::stream::unfold(rx, move |mut rx| async move {
         loop {
             match rx.recv().await {
@@ -232,7 +280,8 @@ async fn events(
             }
         }
     });
-    Sse::new(first.chain(live)).keep_alive(KeepAlive::default())
+    Sse::new(first.chain(futures_util::stream::select(live, status_live)))
+        .keep_alive(KeepAlive::default())
 }
 
 #[derive(Deserialize)]

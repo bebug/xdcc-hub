@@ -1,54 +1,57 @@
-//! Request a pack from a bot over IRC and download it via DCC.
+//! Request a pack from a bot over the persistent IRC connection and download it via DCC.
 
-use crate::accounts::AccountStore;
-use crate::auth::authenticate;
-use crate::client::Client;
-use crate::config::Server;
 use crate::dcc::{DccSend, Progress, ctcp_payload, download, parse_dcc_send};
 use crate::irc::Message;
+use crate::status::ConnState;
+use crate::supervisor::ServerHandle;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Duration;
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
-/// Connect, join the server's channels, send `xdcc send #pack` to `bot`, wait up to `offer_wait`
-/// for its DCC SEND offer and download the file into `dir`.
+/// Send `xdcc send #pack` to `bot`, wait up to `offer_wait` for its DCC SEND offer and download
+/// the file into `dir`. Uses the server's persistent connection (no new IRC login per download).
 pub async fn fetch_pack(
-    server: &Server,
+    h: &ServerHandle,
     bot: &str,
     pack: u32,
     dir: &Path,
     offer_wait: Duration,
     progress: &watch::Sender<Progress>,
-    accounts: &Mutex<AccountStore>,
 ) -> Result<PathBuf> {
-    let spec = server.to_spec();
-    let mut c = Client::connect(&spec.addr, &spec.nicks).await?;
-    authenticate(&mut c, &server.id, &server.auth, accounts).await?;
-    for ch in &server.channels {
-        c.join(&ch.name).await?;
+    let status = h.wait_settled(Duration::from_secs(10)).await;
+    if status.state != ConnState::Connected {
+        bail!(
+            "not connected: {}",
+            status.error.as_deref().unwrap_or("connecting")
+        );
     }
+    let mut rx = h.subscribe(); // before the request, so the offer cannot be missed
     let cmd = format!("xdcc send #{pack}");
-    c.send(&Message::new("PRIVMSG", &[bot, &cmd])).await?;
-    let offer = wait_for_offer(&mut c, bot, offer_wait).await?;
+    h.send(Message::new("PRIVMSG", &[bot, &cmd])).await?;
+    let offer = wait_for_offer(&mut rx, bot, offer_wait).await?;
     tracing::info!(file = %offer.filename, size = offer.size, "DCC offer");
-    // Keep draining IRC (PING/PONG) while the transfer runs.
-    let irc_pump = async { while let Ok(Some(_)) = c.next_message().await {} };
-    tokio::select! {
-        r = download(&offer, dir, progress) => r,
-        _ = irc_pump => bail!("IRC connection closed during transfer"),
-    }
+    download(&offer, dir, progress).await
 }
 
-async fn wait_for_offer(c: &mut Client, bot: &str, wait: Duration) -> Result<DccSend> {
+async fn wait_for_offer(
+    rx: &mut broadcast::Receiver<Message>,
+    bot: &str,
+    wait: Duration,
+) -> Result<DccSend> {
     let deadline = Instant::now() + wait;
     loop {
-        let m = timeout_at(deadline, c.next_message())
-            .await
-            .context("no DCC offer before timeout")??
-            .context("connection closed while waiting for offer")?;
+        let m = match timeout_at(deadline, rx.recv()).await {
+            Err(_) => bail!("no DCC offer before timeout"),
+            Ok(Err(RecvError::Lagged(_))) => continue,
+            Ok(Err(RecvError::Closed)) => {
+                return Err(anyhow::anyhow!("connection task stopped"))
+                    .context("waiting for offer");
+            }
+            Ok(Ok(m)) => m,
+        };
         if m.command != "PRIVMSG" || !m.nick().is_some_and(|n| n.eq_ignore_ascii_case(bot)) {
             continue;
         }
@@ -67,8 +70,10 @@ async fn wait_for_offer(c: &mut Client, bot: &str, wait: Duration) -> Result<Dcc
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::supervisor::{Hub, tests::no_accounts};
 
-    /// Needs the local testbed on :6667 (`cargo test -- --ignored`): downloads MusicBot pack 2 (4 MB).
+    /// Needs the local testbed on :6667 (`cargo test -- --ignored --test-threads=1`):
+    /// downloads MusicBot pack 2 (4 MB) twice over the SAME connection.
     #[tokio::test]
     #[ignore]
     async fn live_download_from_testbed() {
@@ -76,22 +81,19 @@ mod tests {
             "channels":[{"name":"#music","search":{"command":"@find {query}","reply":"channel"},
             "result_pattern":"(?P<pack>\\d+) (?P<name>.+)"}]}]}"##;
         let c = Config::parse(json).unwrap();
+        let hub = Hub::start(&c.servers, &no_accounts());
+        let h = hub.get("local").unwrap();
         let dir = std::env::temp_dir().join(format!("xdcc-hub-live-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (tx, rx) = watch::channel(Progress::default());
-        let p = fetch_pack(
-            &c.servers[0],
-            "MusicBot",
-            2,
-            &dir,
-            Duration::from_secs(10),
-            &tx,
-            &Mutex::new(AccountStore::open("/nonexistent/accounts.json").unwrap()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(std::fs::metadata(&p).unwrap().len(), 4_000_000);
-        assert_eq!(rx.borrow().received, 4_000_000);
+        for _ in 0..2 {
+            let (tx, rx) = watch::channel(Progress::default());
+            let p = fetch_pack(h, "MusicBot", 2, &dir, Duration::from_secs(10), &tx)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), 4_000_000);
+            assert_eq!(rx.borrow().received, 4_000_000);
+        }
+        assert_eq!(h.status().reconnects, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

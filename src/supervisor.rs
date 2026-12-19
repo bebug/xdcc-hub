@@ -80,8 +80,7 @@ impl ServerHandle {
             }
         })
         .await;
-        let s = rx.borrow().clone();
-        s
+        rx.borrow().clone()
     }
 }
 
@@ -101,6 +100,37 @@ pub fn spawn(server: Server, accounts: Arc<Mutex<AccountStore>>) -> ServerHandle
         events,
         status: status_rx,
         _guard: Arc::new(AbortOnDrop(task.abort_handle())),
+    }
+}
+
+/// All configured servers, each with its persistent connection.
+#[derive(Clone)]
+pub struct Hub {
+    handles: Arc<Vec<ServerHandle>>,
+}
+
+impl Hub {
+    /// Must be called inside a tokio runtime (spawns one task per server).
+    pub fn start(servers: &[Server], accounts: &Arc<Mutex<AccountStore>>) -> Self {
+        let handles = servers
+            .iter()
+            .map(|s| spawn(s.clone(), Arc::clone(accounts)))
+            .collect();
+        Self {
+            handles: Arc::new(handles),
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<&ServerHandle> {
+        self.handles.iter().find(|h| h.id == id)
+    }
+
+    pub fn handles(&self) -> &[ServerHandle] {
+        &self.handles
+    }
+
+    pub fn statuses(&self) -> Vec<ServerStatus> {
+        self.handles.iter().map(ServerHandle::status).collect()
     }
 }
 

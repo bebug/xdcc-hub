@@ -1,68 +1,68 @@
-//! Live search: send the query to every configured channel and collect bot replies until a timeout.
+//! Live search: send the query to every joined channel of every server (over the persistent
+//! connections) and collect bot replies until a timeout.
 
-use crate::accounts::AccountStore;
-use crate::auth::authenticate;
-use crate::client::Client;
-use crate::config::Server;
+use crate::config::{Channel, Server};
 use crate::irc::Message;
 use crate::search::{ResultParser, SearchResult, dedupe, render_command};
-use anyhow::Result;
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use crate::status::{ChanState, ConnState};
+use crate::supervisor::{Hub, ServerHandle};
+use anyhow::{Result, bail};
 use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
-/// Search a single server: connect, join all channels, send the query to each, collect replies.
+/// How long to wait for a connection that is still joining its channels.
+const SETTLE_WAIT: Duration = Duration::from_secs(10);
+
+/// Search a single server: send the query to each *joined* channel, collect replies.
 ///
-/// `reply_window` is how long to keep collecting after the queries went out.
+/// `reply_window` is how long to keep collecting after the queries went out. Note: replies of
+/// other searches running at the same time on this server are collected too (deduped by bot+pack).
 pub async fn search_server(
+    h: &ServerHandle,
     server: &Server,
     query: &str,
     reply_window: Duration,
-    accounts: &Mutex<AccountStore>,
 ) -> Result<Vec<SearchResult>> {
-    let spec = server.to_spec();
-    let addr = spec.addr.clone();
-    let mut c = Client::connect(&addr, &spec.nicks).await?;
-    authenticate(&mut c, &server.id, &server.auth, accounts).await?;
-    let mut parsers = Vec::new();
-    for ch in &server.channels {
-        c.join(&ch.name).await?;
-        parsers.push((ch, ResultParser::new(ch)?));
+    let status = h.wait_settled(SETTLE_WAIT).await;
+    if status.state != ConnState::Connected {
+        bail!(
+            "not connected: {}",
+            status.error.as_deref().unwrap_or("connecting")
+        );
     }
-
-    // Wait until our own JOINs are echoed (max 10 s), then send the queries.
-    let mut pending: HashSet<String> = server
+    let joined: Vec<&Channel> = server
         .channels
         .iter()
-        .map(|ch| ch.name.to_lowercase())
+        .filter(|ch| {
+            status
+                .channels
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&ch.name) && s.state == ChanState::Joined)
+        })
         .collect();
-    let join_deadline = Instant::now() + Duration::from_secs(10);
-    while !pending.is_empty() {
-        match timeout_at(join_deadline, c.next_message()).await {
-            Ok(Ok(Some(m))) => {
-                if m.command == "JOIN"
-                    && m.nick() == Some(c.nick.as_str())
-                    && let Some(ch) = m.params.first()
-                {
-                    pending.remove(&ch.to_lowercase());
-                }
-            }
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
-        }
+    if joined.is_empty() {
+        bail!("no channel joined");
     }
-    for ch in &server.channels {
+    let mut parsers = Vec::new();
+    for ch in &joined {
+        parsers.push((*ch, ResultParser::new(ch)?));
+    }
+
+    let mut rx = h.subscribe(); // before sending, so no reply is missed
+    for ch in &joined {
         let cmd = render_command(&ch.search.command, query);
-        c.send(&Message::new("PRIVMSG", &[&ch.name, &cmd])).await?;
+        h.send(Message::new("PRIVMSG", &[&ch.name, &cmd])).await?;
     }
 
     let deadline = Instant::now() + reply_window;
     let mut results = Vec::new();
     loop {
-        let m = match timeout_at(deadline, c.next_message()).await {
-            Ok(Ok(Some(m))) => m,
-            _ => break, // timeout, EOF or error: return what we have
+        let m = match timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(m)) => m,
+            Ok(Err(RecvError::Lagged(_))) => continue,
+            _ => break, // timeout or connection task gone: return what we have
         };
         if m.command != "PRIVMSG" {
             continue;
@@ -71,9 +71,6 @@ pub async fn search_server(
         else {
             continue;
         };
-        if bot == c.nick {
-            continue;
-        }
         if let Some((ch, p)) = parsers
             .iter()
             .find(|(ch, _)| ch.name.eq_ignore_ascii_case(target))
@@ -87,18 +84,20 @@ pub async fn search_server(
 
 /// Search all servers in parallel. Servers that fail are logged and skipped.
 pub async fn search_all(
+    hub: &Hub,
     servers: &[Server],
     query: &str,
     reply_window: Duration,
-    accounts: &Arc<Mutex<AccountStore>>,
 ) -> Vec<SearchResult> {
     let mut set = JoinSet::new();
     for s in servers {
+        let Some(h) = hub.get(&s.id).cloned() else {
+            continue;
+        };
         let s = s.clone();
         let q = query.to_string();
-        let accounts = Arc::clone(accounts);
         set.spawn(async move {
-            let r = search_server(&s, &q, reply_window, &accounts).await;
+            let r = search_server(&h, &s, &q, reply_window).await;
             (s.id, r)
         });
     }
@@ -116,11 +115,8 @@ pub async fn search_all(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn no_accounts() -> Mutex<AccountStore> {
-        Mutex::new(AccountStore::open("/nonexistent/accounts.json").unwrap())
-    }
     use crate::config::Config;
+    use crate::supervisor::tests::no_accounts;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -157,11 +153,12 @@ mod tests {
             }
         });
         let c = cfg(port, "me");
+        let hub = Hub::start(&c.servers, &no_accounts());
         let r = search_server(
+            hub.get("fake").unwrap(),
             &c.servers[0],
             "x",
             Duration::from_millis(300),
-            &no_accounts(),
         )
         .await
         .unwrap();
@@ -170,7 +167,41 @@ mod tests {
         assert_eq!(r[0].bot, "Bot");
     }
 
-    /// Needs the local testbed on :6667 (`cargo test -- --ignored`).
+    /// A channel the server refuses (474) is skipped, and if nothing is joined we get an error.
+    #[tokio::test]
+    async fn refused_channel_is_reported_not_searched() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            while let Some(line) = r.next_line().await.unwrap() {
+                if line.starts_with("NICK") {
+                    w.write_all(b":s 001 me :hi\r\n").await.unwrap();
+                } else if line == "JOIN #a" {
+                    w.write_all(b":s 474 me #a :Cannot join channel (+b)\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let c = cfg(port, "me");
+        let hub = Hub::start(&c.servers, &no_accounts());
+        let e = search_server(
+            hub.get("fake").unwrap(),
+            &c.servers[0],
+            "x",
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("no channel joined"), "{e}");
+        let st = hub.get("fake").unwrap().status();
+        assert!(st.channels[0].error.as_deref().unwrap().contains("474"));
+    }
+
+    /// Needs the local testbed on :6667 (`cargo test -- --ignored --test-threads=1`).
     #[tokio::test]
     #[ignore]
     async fn live_search_big_hits_movies_and_music() {
@@ -181,14 +212,13 @@ mod tests {
             {"name":"#music","search":{"command":"@find {query}","reply":"channel"},
              "result_pattern":"xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"}]}]}"##;
         let c = Config::parse(json).unwrap();
-        let r = search_all(
-            &c.servers,
-            "big",
-            Duration::from_secs(3),
-            &Arc::new(no_accounts()),
-        )
-        .await;
+        let hub = Hub::start(&c.servers, &no_accounts());
+        let r = search_all(&hub, &c.servers, "big", Duration::from_secs(3)).await;
         assert!(r.iter().any(|x| x.channel == "#movies"), "{r:?}");
         assert!(r.iter().any(|x| x.channel == "#music"), "{r:?}");
+        // second search reuses the same connection (no new JOINs / auth)
+        let r2 = search_all(&hub, &c.servers, "big", Duration::from_secs(3)).await;
+        assert_eq!(r.len(), r2.len());
+        assert_eq!(hub.get("local").unwrap().status().reconnects, 0);
     }
 }
