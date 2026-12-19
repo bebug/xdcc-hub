@@ -74,3 +74,36 @@ export function filterSort(results, active, sort) {
   }
   return list.sort((a, b) => a.name.localeCompare(b.name));
 }
+
+/**
+ * Geschwindigkeit (B/s, exponentiell geglättet) aus zwei Fortschritts-Samples.
+ * prev: {t, received, speed} | undefined; gibt neues Sample zurück.
+ */
+export function sample(prev, received, now) {
+  if (!prev || now <= prev.t || received < prev.received) return { t: now, received, speed: 0 };
+  const inst = ((received - prev.received) * 1000) / (now - prev.t);
+  const speed = prev.speed > 0 ? prev.speed * 0.6 + inst * 0.4 : inst;
+  return { t: now, received, speed };
+}
+
+/** Restdauer in Sekunden; null wenn unbekannt. */
+export function etaSeconds(d, speed) {
+  if (!(speed > 0) || !(d?.total > 0)) return null;
+  return Math.max(0, Math.round((d.total - d.received) / speed));
+}
+
+/** 75 -> "1:15", 3700 -> "1:01:40"; null -> "–". */
+export function formatEta(s) {
+  if (s == null) return '–';
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const p = (n) => String(n).padStart(2, '0');
+  return h ? `${h}:${p(m)}:${p(sec)}` : `${m}:${p(sec)}`;
+}
+
+/** Status -> Farbklasse (warn/ok/err/run). */
+export function statusClass(status) {
+  if (status === 'done') return 'ok';
+  if (status === 'failed' || status === 'error') return 'err';
+  if (status === 'queued' || status === 'waiting') return 'warn';
+  return 'run';
+}

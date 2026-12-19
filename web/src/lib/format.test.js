@@ -58,3 +58,28 @@ describe('Treffer-Helfer', () => {
     expect(filterSort(hits, null, 'name').map((h) => h.name)).toEqual(['A.mp3', 'B.mkv', 'C.zip']);
   });
 });
+
+import { sample, etaSeconds, formatEta, statusClass } from './format.js';
+
+describe('Speed/ETA', () => {
+  it('sample', () => {
+    const a = sample(undefined, 0, 1000);
+    expect(a.speed).toBe(0);
+    const b = sample(a, 1000, 2000);
+    expect(b.speed).toBe(1000);
+    expect(sample(b, 500, 3000).speed).toBe(0); // Reset
+  });
+  it('eta', () => {
+    expect(etaSeconds({ total: 3000, received: 1000 }, 1000)).toBe(2);
+    expect(etaSeconds({ total: 0, received: 0 }, 1000)).toBeNull();
+    expect(etaSeconds({ total: 10, received: 0 }, 0)).toBeNull();
+    expect(formatEta(75)).toBe('1:15');
+    expect(formatEta(3700)).toBe('1:01:40');
+    expect(formatEta(null)).toBe('–');
+  });
+  it('statusClass', () => {
+    expect(statusClass('done')).toBe('ok');
+    expect(statusClass('failed')).toBe('err');
+    expect(statusClass('downloading')).toBe('run');
+  });
+});
