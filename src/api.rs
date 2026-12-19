@@ -1,20 +1,51 @@
 //! axum REST API.
 
 use crate::config::Config;
+use crate::dcc::Progress;
 use crate::livesearch::search_all;
 use crate::search::SearchResult;
-use axum::extract::{Query, State};
+use crate::transfer::fetch_pack;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::{broadcast, watch};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Running,
+    Done,
+    Failed,
+}
+
+/// State of one download, as exposed via REST and SSE.
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadInfo {
+    pub id: u64,
+    pub server: String,
+    pub bot: String,
+    pub pack: u32,
+    pub status: Status,
+    pub received: u64,
+    pub total: u64,
+    pub file: Option<String>,
+    pub error: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<Config>,
     pub search_window: Duration,
+    pub offer_wait: Duration,
+    downloads: Arc<Mutex<BTreeMap<u64, DownloadInfo>>>,
+    next_id: Arc<AtomicU64>,
+    pub events: broadcast::Sender<DownloadInfo>,
 }
 
 impl AppState {
@@ -22,7 +53,75 @@ impl AppState {
         Self {
             cfg: Arc::new(cfg),
             search_window: Duration::from_secs(4),
+            offer_wait: Duration::from_secs(30),
+            downloads: Arc::default(),
+            next_id: Arc::new(AtomicU64::new(1)),
+            events: broadcast::channel(256).0,
         }
+    }
+
+    /// Mutate a download entry and broadcast the new state.
+    fn update(&self, id: u64, f: impl FnOnce(&mut DownloadInfo)) {
+        let mut map = self.downloads.lock().unwrap();
+        if let Some(d) = map.get_mut(&id) {
+            f(d);
+            let _ = self.events.send(d.clone());
+        }
+    }
+
+    fn start_download(&self, server: &str, bot: String, pack: u32) -> Option<DownloadInfo> {
+        let srv = self.cfg.servers.iter().find(|s| s.id == server)?.clone();
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let info = DownloadInfo {
+            id,
+            server: srv.id.clone(),
+            bot: bot.clone(),
+            pack,
+            status: Status::Running,
+            received: 0,
+            total: 0,
+            file: None,
+            error: None,
+        };
+        self.downloads.lock().unwrap().insert(id, info.clone());
+        let _ = self.events.send(info.clone());
+
+        let st = self.clone();
+        tokio::spawn(async move {
+            let (tx, mut rx) = watch::channel(Progress::default());
+            let dir = std::path::PathBuf::from(&st.cfg.download_dir);
+            let offer_wait = st.offer_wait;
+            let fetch =
+                tokio::spawn(
+                    async move { fetch_pack(&srv, &bot, pack, &dir, offer_wait, &tx).await },
+                );
+            while rx.changed().await.is_ok() {
+                let p = *rx.borrow_and_update();
+                st.update(id, |d| {
+                    d.received = p.received;
+                    d.total = p.total;
+                });
+            }
+            let res = fetch.await;
+            st.update(id, |d| match res {
+                Ok(Ok(path)) => {
+                    d.status = Status::Done;
+                    d.file = Some(path.display().to_string());
+                    if d.total > 0 {
+                        d.received = d.total;
+                    }
+                }
+                Ok(Err(e)) => {
+                    d.status = Status::Failed;
+                    d.error = Some(format!("{e:#}"));
+                }
+                Err(e) => {
+                    d.status = Status::Failed;
+                    d.error = Some(format!("task failed: {e}"));
+                }
+            });
+        });
+        Some(info)
     }
 }
 
@@ -30,6 +129,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/search", get(search))
+        .route("/api/downloads", get(list_downloads).post(create_download))
+        .route("/api/downloads/{id}", get(get_download))
         .with_state(state)
 }
 
@@ -60,6 +161,42 @@ async fn search(
     Ok(Json(SearchResponse { query: q, results }))
 }
 
+#[derive(Deserialize)]
+struct NewDownload {
+    server: String,
+    bot: String,
+    pack: u32,
+}
+
+async fn create_download(
+    State(st): State<AppState>,
+    Json(req): Json<NewDownload>,
+) -> Result<(StatusCode, Json<DownloadInfo>), (StatusCode, &'static str)> {
+    if req.bot.trim().is_empty() || req.bot.contains(char::is_whitespace) {
+        return Err((StatusCode::BAD_REQUEST, "invalid bot nick"));
+    }
+    st.start_download(&req.server, req.bot, req.pack)
+        .map(|d| (StatusCode::ACCEPTED, Json(d)))
+        .ok_or((StatusCode::NOT_FOUND, "unknown server"))
+}
+
+async fn list_downloads(State(st): State<AppState>) -> Json<Vec<DownloadInfo>> {
+    Json(st.downloads.lock().unwrap().values().cloned().collect())
+}
+
+async fn get_download(
+    State(st): State<AppState>,
+    Path(id): Path<u64>,
+) -> Result<Json<DownloadInfo>, StatusCode> {
+    st.downloads
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,6 +219,43 @@ mod tests {
         let st = r.status();
         let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
         (st, String::from_utf8_lossy(&b).into_owned())
+    }
+
+    async fn post_json(app: Router, uri: &str, body: &str) -> StatusCode {
+        app.oneshot(
+            Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+    }
+
+    #[tokio::test]
+    async fn downloads_validation_and_listing() {
+        let st = empty_state();
+        let u = "/api/downloads";
+        let b = r#"{"server":"nope","bot":"B","pack":1}"#;
+        assert_eq!(
+            post_json(router(st.clone()), u, b).await,
+            StatusCode::NOT_FOUND
+        );
+        let b = r#"{"server":"nope","bot":"a b","pack":1}"#;
+        assert_eq!(
+            post_json(router(st.clone()), u, b).await,
+            StatusCode::BAD_REQUEST
+        );
+        let b = r#"{"server":"nope"}"#;
+        assert_eq!(
+            post_json(router(st.clone()), u, b).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let (s, b) = get_req(router(st.clone()), u).await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "[]"));
+        let (s, _) = get_req(router(st), "/api/downloads/7").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
