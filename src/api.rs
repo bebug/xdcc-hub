@@ -9,7 +9,7 @@ use crate::status::ServerStatus;
 use crate::supervisor::Hub;
 use crate::transfer::fetch_pack;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -43,6 +43,9 @@ pub struct DownloadInfo {
     pub total: u64,
     pub file: Option<String>,
     pub error: Option<String>,
+    /// Browser window (client id) that started the download; never sent to clients.
+    #[serde(skip_serializing)]
+    pub owner: String,
 }
 
 #[derive(Clone)]
@@ -56,6 +59,41 @@ pub struct AppState {
     pub events: broadcast::Sender<DownloadInfo>,
     pub hub: Hub,
     status_events: broadcast::Sender<ServerStatus>,
+}
+
+/// Identifies one browser window (random id kept in its sessionStorage). This separates what each
+/// window sees; it is NOT authentication. Sent as header `x-client-id`, or as `?client=` where
+/// headers are impossible (EventSource, plain download links).
+#[derive(Deserialize, Default)]
+struct ClientQuery {
+    client: Option<String>,
+}
+
+fn valid_client_id(s: &str) -> bool {
+    (8..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn client_id(headers: &HeaderMap, q: &ClientQuery) -> Result<String, (StatusCode, &'static str)> {
+    let v = headers
+        .get("x-client-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| q.client.clone());
+    match v {
+        Some(v) if valid_client_id(&v) => Ok(v),
+        _ => Err((StatusCode::BAD_REQUEST, "missing or invalid client id")),
+    }
+}
+
+impl AppState {
+    /// Is download `id` owned by `owner`? `None` = unknown id.
+    fn owned_by(&self, id: u64, owner: &str) -> Option<bool> {
+        self.downloads
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|d| d.owner == owner)
+    }
 }
 
 /// `accounts.json` path: `XDCC_HUB_ACCOUNTS` or `./accounts.json`. A broken file makes startup
@@ -105,7 +143,13 @@ impl AppState {
         }
     }
 
-    fn start_download(&self, server: &str, bot: String, pack: u32) -> Option<DownloadInfo> {
+    fn start_download(
+        &self,
+        server: &str,
+        bot: String,
+        pack: u32,
+        owner: String,
+    ) -> Option<DownloadInfo> {
         let handle = self.hub.get(server)?.clone();
         let srv_id = server.to_string();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
@@ -119,6 +163,7 @@ impl AppState {
             total: 0,
             file: None,
             error: None,
+            owner,
         };
         self.downloads.lock().unwrap().insert(id, info.clone());
         let _ = self.events.send(info.clone());
@@ -249,11 +294,24 @@ fn to_event(d: &DownloadInfo) -> Result<Event, Infallible> {
 /// snapshot of both.
 async fn events(
     State(st): State<AppState>,
-) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    Query(cq): Query<ClientQuery>,
+    headers: HeaderMap,
+) -> Result<
+    Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>,
+    (StatusCode, &'static str),
+> {
+    let owner = client_id(&headers, &cq)?;
     // Subscribe before taking the snapshot so no update is lost.
     let rx = st.events.subscribe();
     let status_rx = st.status_events.subscribe();
-    let snapshot: Vec<DownloadInfo> = st.downloads.lock().unwrap().values().cloned().collect();
+    let snapshot: Vec<DownloadInfo> = st
+        .downloads
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|d| d.owner == owner)
+        .cloned()
+        .collect();
     let statuses = st.hub.statuses();
     let first = futures_util::stream::iter(
         statuses
@@ -271,17 +329,23 @@ async fn events(
             }
         }
     });
-    let live = futures_util::stream::unfold(rx, move |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(d) => return Some((to_event(&d), rx)),
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
+    let live = futures_util::stream::unfold(rx, move |mut rx| {
+        let owner = owner.clone();
+        async move {
+            loop {
+                match rx.recv().await {
+                    Ok(d) if d.owner != owner => continue, // another window's download
+                    Ok(d) => return Some((to_event(&d), rx)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
             }
         }
     });
-    Sse::new(first.chain(futures_util::stream::select(live, status_live)))
-        .keep_alive(KeepAlive::default())
+    Ok(
+        Sse::new(first.chain(futures_util::stream::select(live, status_live)))
+            .keep_alive(KeepAlive::default()),
+    )
 }
 
 #[derive(Deserialize)]
@@ -293,37 +357,66 @@ struct NewDownload {
 
 async fn create_download(
     State(st): State<AppState>,
+    Query(cq): Query<ClientQuery>,
+    headers: HeaderMap,
     Json(req): Json<NewDownload>,
 ) -> Result<(StatusCode, Json<DownloadInfo>), (StatusCode, &'static str)> {
+    let owner = client_id(&headers, &cq)?;
     if req.bot.trim().is_empty() || req.bot.contains(char::is_whitespace) {
         return Err((StatusCode::BAD_REQUEST, "invalid bot nick"));
     }
-    st.start_download(&req.server, req.bot, req.pack)
+    st.start_download(&req.server, req.bot, req.pack, owner)
         .map(|d| (StatusCode::ACCEPTED, Json(d)))
         .ok_or((StatusCode::NOT_FOUND, "unknown server"))
 }
 
-async fn list_downloads(State(st): State<AppState>) -> Json<Vec<DownloadInfo>> {
-    Json(st.downloads.lock().unwrap().values().cloned().collect())
+async fn list_downloads(
+    State(st): State<AppState>,
+    Query(cq): Query<ClientQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<DownloadInfo>>, (StatusCode, &'static str)> {
+    let owner = client_id(&headers, &cq)?;
+    Ok(Json(
+        st.downloads
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|d| d.owner == owner)
+            .cloned()
+            .collect(),
+    ))
 }
 
 async fn get_download(
     State(st): State<AppState>,
     Path(id): Path<u64>,
-) -> Result<Json<DownloadInfo>, StatusCode> {
+    Query(cq): Query<ClientQuery>,
+    headers: HeaderMap,
+) -> Result<Json<DownloadInfo>, (StatusCode, &'static str)> {
+    let owner = client_id(&headers, &cq)?;
+    // other windows' downloads look exactly like unknown ids
+    if st.owned_by(id, &owner) != Some(true) {
+        return Err((StatusCode::NOT_FOUND, "unknown download"));
+    }
     st.downloads
         .lock()
         .unwrap()
         .get(&id)
         .cloned()
         .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or((StatusCode::NOT_FOUND, "unknown download"))
 }
 
 async fn cancel_download(
     State(st): State<AppState>,
     Path(id): Path<u64>,
+    Query(cq): Query<ClientQuery>,
+    headers: HeaderMap,
 ) -> Result<Json<DownloadInfo>, (StatusCode, &'static str)> {
+    let owner = client_id(&headers, &cq)?;
+    if st.owned_by(id, &owner) != Some(true) {
+        return Err((StatusCode::NOT_FOUND, "unknown download"));
+    }
     st.cancel(id).map(Json).map_err(|unknown| {
         if unknown {
             (StatusCode::NOT_FOUND, "unknown download")
@@ -336,9 +429,16 @@ async fn cancel_download(
 async fn download_file(
     State(st): State<AppState>,
     Path(id): Path<u64>,
+    Query(cq): Query<ClientQuery>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    let Ok(owner) = client_id(&headers, &cq) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if st.owned_by(id, &owner) != Some(true) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let file = {
         let map = st.downloads.lock().unwrap();
         match map.get(&id) {
@@ -382,6 +482,7 @@ mod tests {
             total: 0,
             file,
             error: None,
+            owner: "testclient1".into(),
         };
         {
             let mut m = st.downloads.lock().unwrap();
@@ -397,6 +498,7 @@ mod tests {
         let r = router(st)
             .oneshot(
                 Request::get("/api/downloads/1/file")
+                    .header("x-client-id", "testclient1")
                     .header("range", "bytes=3-5")
                     .body(Body::empty())
                     .unwrap(),
@@ -418,7 +520,12 @@ mod tests {
 
     async fn get_req(app: Router, uri: &str) -> (StatusCode, String) {
         let r = app
-            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get(uri)
+                    .header("x-client-id", "testclient1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         let st = r.status();
@@ -430,6 +537,7 @@ mod tests {
         app.oneshot(
             Request::post(uri)
                 .header("content-type", "application/json")
+                .header("x-client-id", "testclient1")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
         )
@@ -476,10 +584,15 @@ mod tests {
             total: 100,
             file: None,
             error: None,
+            owner: "testclient1".into(),
         };
         st.downloads.lock().unwrap().insert(1, mk(1, 10));
         let r = router(st.clone())
-            .oneshot(Request::get("/api/events").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/events?client=testclient1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(r.headers()["content-type"], "text/event-stream");
@@ -509,6 +622,7 @@ mod tests {
             total: 0,
             file: None,
             error: None,
+            owner: "testclient1".into(),
         };
         {
             let mut m = st.downloads.lock().unwrap();
@@ -537,6 +651,97 @@ mod tests {
         assert!(b.contains(r#""status":"cancelled""#), "{b}");
         // second cancel: no longer running
         assert_eq!(post_json(router(st), &u(1), "").await, StatusCode::CONFLICT);
+    }
+
+    /// Two browser windows (client ids) must not see or touch each other's downloads.
+    #[tokio::test]
+    async fn windows_are_isolated() {
+        let dir = std::env::temp_dir().join(format!("xh-iso-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.bin");
+        std::fs::write(&p, b"secret").unwrap();
+        let st = empty_state();
+        st.downloads.lock().unwrap().insert(
+            1,
+            DownloadInfo {
+                id: 1,
+                server: "s".into(),
+                bot: "b".into(),
+                pack: 1,
+                status: Status::Done,
+                received: 6,
+                total: 6,
+                file: Some(p.display().to_string()),
+                error: None,
+                owner: "windowAAAA".into(),
+            },
+        );
+        let as_b = |uri: &str| format!("{uri}?client=windowBBBB");
+        let as_a = |uri: &str| format!("{uri}?client=windowAAAA");
+
+        // owner sees it
+        let (s, b) = get_req_anon(router(st.clone()), &as_a("/api/downloads")).await;
+        assert!(s == StatusCode::OK && b.contains("\"id\":1"), "{s} {b}");
+        let (s, b) = get_req_anon(router(st.clone()), &as_a("/api/downloads/1/file")).await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "secret"));
+
+        // another window: empty list, 404 for get/file/cancel, never the content
+        let (s, b) = get_req_anon(router(st.clone()), &as_b("/api/downloads")).await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "[]"));
+        for uri in ["/api/downloads/1", "/api/downloads/1/file"] {
+            let (s, b) = get_req_anon(router(st.clone()), &as_b(uri)).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{uri}");
+            assert!(!b.contains("secret"));
+        }
+        let r = router(st.clone())
+            .oneshot(
+                Request::post(as_b("/api/downloads/1/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        // no / malformed client id -> 400
+        for uri in [
+            "/api/downloads",
+            "/api/downloads?client=x",
+            "/api/downloads?client=bad%20id!!!",
+        ] {
+            let (s, _) = get_req_anon(router(st.clone()), uri).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{uri}");
+        }
+
+        // SSE: window B gets no download events of window A (only status events)
+        let r = router(st.clone())
+            .oneshot(
+                Request::get(as_b("/api/events"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut stream = r.into_body().into_data_stream();
+        st.events
+            .send(st.downloads.lock().unwrap().get(&1).cloned().unwrap())
+            .unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_millis(300), stream.next()).await;
+        assert!(
+            got.is_err(),
+            "window B received A's download event: {got:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    async fn get_req_anon(app: Router, uri: &str) -> (StatusCode, String) {
+        let r = app
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let st = r.status();
+        let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        (st, String::from_utf8_lossy(&b).into_owned())
     }
 
     #[tokio::test]
