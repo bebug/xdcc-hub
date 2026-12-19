@@ -1,3 +1,7 @@
+#![allow(dead_code)]
+
+mod irc;
+
 fn main() {
-    println!("Hello, world!");
+    println!("xdcc-hub");
 }
