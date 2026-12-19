@@ -92,6 +92,19 @@ impl ServerStatus {
         }
     }
 
+    /// Channels that are not joined (failed): candidates for a retry. Empty while not connected
+    /// (the reconnect re-joins everything anyway).
+    pub fn failed_channels(&self) -> Vec<String> {
+        if self.state != ConnState::Connected {
+            return vec![];
+        }
+        self.channels
+            .iter()
+            .filter(|c| c.state == ChanState::Failed)
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
     fn chan(&mut self, name: &str) -> Option<&mut ChannelStatus> {
         self.channels
             .iter_mut()

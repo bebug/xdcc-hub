@@ -123,6 +123,7 @@ mod tests {
 
     fn chan() -> Channel {
         Channel {
+            key: None,
             name: "#movies".into(),
             search: Search {
                 command: "!s {query}".into(),

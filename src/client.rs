@@ -124,7 +124,22 @@ impl Client {
     }
 
     pub async fn join(&mut self, channel: &str) -> Result<()> {
-        self.send(&Message::new("JOIN", &[channel])).await
+        self.join_with_key(channel, None).await
+    }
+
+    /// `JOIN #chan [key]`
+    pub async fn join_with_key(&mut self, channel: &str, key: Option<&str>) -> Result<()> {
+        match key {
+            Some(k) => self.send(&Message::new("JOIN", &[channel, k])).await,
+            None => self.send(&Message::new("JOIN", &[channel])).await,
+        }
+    }
+
+    /// Send a configured raw line (`perform`). Single line only; CR/LF/NUL are refused.
+    pub async fn send_raw(&mut self, line: &str) -> Result<()> {
+        anyhow::ensure!(!line.contains(['\r', '\n', '\0']), "invalid perform line");
+        self.framed.send(line.to_string()).await?;
+        Ok(())
     }
 
     /// Next message; answers PING transparently. `None` on EOF.

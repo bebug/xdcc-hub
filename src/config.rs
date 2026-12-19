@@ -133,6 +133,21 @@ pub struct Server {
     #[serde(default)]
     pub auth: Auth,
     pub channels: Vec<Channel>,
+    /// Raw IRC lines sent after login/auth and before joining, e.g. `MODE mynick +x` or
+    /// `PRIVMSG HostServ :ON`. Not logged (may contain secrets).
+    #[serde(default)]
+    pub perform: Vec<String>,
+    /// Wait this long after `perform` before joining (vHost/cloak must be active first).
+    #[serde(default)]
+    pub join_delay_ms: u64,
+    /// Re-send JOIN for channels that are not joined every N seconds (invite-only, banned, +R,
+    /// bad key, kicked ...). 0 = never retry.
+    #[serde(default = "default_join_retry")]
+    pub join_retry_secs: u64,
+}
+
+fn default_join_retry() -> u64 {
+    60
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -167,6 +182,9 @@ impl Default for Auth {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Channel {
     pub name: String,
+    /// Channel password (mode +k): sent as `JOIN #chan <key>`.
+    #[serde(default)]
+    pub key: Option<String>,
     pub search: Search,
     pub result_pattern: String,
 }
@@ -257,7 +275,23 @@ impl Config {
                     s.id, s.auth.method
                 ));
             }
+            for line in &s.perform {
+                if line.trim().is_empty() || line.contains(['\r', '\n', '\0']) {
+                    return bad(format!(
+                        "server '{}': perform lines must be non-empty single IRC lines",
+                        s.id
+                    ));
+                }
+            }
             for ch in &s.channels {
+                if let Some(k) = &ch.key
+                    && (k.is_empty() || k.contains([' ', ',', '\r', '\n', '\0']))
+                {
+                    return bad(format!(
+                        "{}/{}: key must be non-empty without spaces or commas",
+                        s.id, ch.name
+                    ));
+                }
                 if !(ch.name.starts_with('#') || ch.name.starts_with('&')) {
                     return bad(format!("server '{}': bad channel '{}'", s.id, ch.name));
                 }
@@ -308,7 +342,15 @@ impl Server {
                 ca_file: self.tls_ca_file.as_ref().map(std::path::PathBuf::from),
             }),
             nicks,
-            channels: self.channels.iter().map(|c| c.name.clone()).collect(),
+            channels: self
+                .channels
+                .iter()
+                .map(|c| (c.name.clone(), c.key.clone()))
+                .collect(),
+            perform: self.perform.clone(),
+            join_delay: Duration::from_millis(self.join_delay_ms),
+            join_retry: (self.join_retry_secs > 0)
+                .then(|| Duration::from_secs(self.join_retry_secs)),
             backoff_base: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
         }
@@ -328,7 +370,13 @@ mod tests {
         let spec = c.servers[0].to_spec();
         assert_eq!(spec.addr, "127.0.0.1:6667");
         assert_eq!(spec.nicks.len(), 3);
-        assert_eq!(spec.channels, vec!["#movies", "#music"]);
+        assert_eq!(
+            spec.channels
+                .iter()
+                .map(|c| c.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["#movies", "#music"]
+        );
     }
 
     #[test]
@@ -403,5 +451,24 @@ mod tests {
         let json2 = json.replace("\"reply\"", "\"command\":\"@search {query}\",\"reply\"");
         let c = Config::parse(&json2).unwrap();
         assert_eq!(c.servers[0].channels[0].search.command, "@search {query}");
+    }
+
+    #[test]
+    fn rejects_bad_keys_and_perform_lines() {
+        let mk = |extra: &str, key: &str| {
+            format!(
+                r##"{{"download_dir":"d","servers":[{{"id":"a","host":"h","port":1,"nick":"n"{extra},
+                "channels":[{{"name":"#a"{key},"search":{{"reply":"channel"}},
+                "result_pattern":"(?P<pack>\\d+) (?P<size>\\S+) (?P<name>.+)"}}]}}]}}"##
+            )
+        };
+        assert!(Config::parse(&mk(r#","perform":["MODE n +x"]"#, r#","key":"pw""#)).is_ok());
+        assert!(Config::parse(&mk("", r#","key":"has space""#)).is_err());
+        assert!(Config::parse(&mk("", r#","key":"""#)).is_err());
+        assert!(Config::parse(&mk(r#","perform":["MODE n +x\r\nQUIT"]"#, "")).is_err());
+        assert!(Config::parse(&mk(r#","perform":[""]"#, "")).is_err());
+        let c = Config::parse(&mk("", "")).unwrap();
+        assert_eq!(c.servers[0].join_retry_secs, 60);
+        assert_eq!(c.servers[0].join_delay_ms, 0);
     }
 }

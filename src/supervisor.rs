@@ -21,7 +21,11 @@ pub struct ServerSpec {
     pub host: String,
     pub tls: Option<crate::tls::TlsOpts>,
     pub nicks: Vec<String>,
-    pub channels: Vec<String>,
+    /// (name, optional key)
+    pub channels: Vec<(String, Option<String>)>,
+    pub perform: Vec<String>,
+    pub join_delay: Duration,
+    pub join_retry: Option<Duration>,
     pub backoff_base: Duration,
     pub backoff_max: Duration,
 }
@@ -207,11 +211,37 @@ async fn session(
     while cmd_rx.try_recv().is_ok() {} // drop commands queued for the previous connection
     let me = c.nick.clone();
     status.send_modify(|s| s.set_connected(&me));
-    for ch in &spec.channels {
-        c.join(ch).await?;
+    for line in &spec.perform {
+        c.send_raw(line).await?;
     }
+    if !spec.perform.is_empty() || !spec.join_delay.is_zero() {
+        // keep answering PINGs while we wait for vhost/cloak to become active
+        let until = tokio::time::Instant::now() + spec.join_delay.max(Duration::from_millis(300));
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(until) => break,
+                m = c.next_message() => {
+                    let Some(m) = m? else { return Ok(()) };
+                    status.send_if_modified(|s| s.apply(&me, &m));
+                    let _ = events.send(m);
+                }
+            }
+        }
+    }
+    for (ch, key) in &spec.channels {
+        c.join_with_key(ch, key.as_deref()).await?;
+    }
+    let mut retry = tokio::time::interval(spec.join_retry.unwrap_or(Duration::from_secs(3600)));
+    retry.tick().await; // first tick fires immediately
     loop {
         tokio::select! {
+            _ = retry.tick(), if spec.join_retry.is_some() => {
+                let failed = status.borrow().failed_channels();
+                for (ch, key) in spec.channels.iter().filter(|(n, _)| failed.iter().any(|f| f.eq_ignore_ascii_case(n))) {
+                    tracing::info!(server = %server.id, channel = %ch, "retrying join");
+                    c.join_with_key(ch, key.as_deref()).await?;
+                }
+            }
             m = c.next_message() => {
                 let Some(m) = m? else { return Ok(()) };
                 status.send_if_modified(|s| s.apply(&me, &m));
@@ -369,5 +399,135 @@ pub(crate) mod tests {
             "after restart: {s:?}"
         );
         assert!(s.reconnects >= 1);
+    }
+
+    /// Fake server: logs every line; JOIN #a needs key "sesame" (475 otherwise); JOIN #b is refused
+    /// with 477 the first time and accepted afterwards.
+    async fn fussy_server() -> (u16, Arc<Mutex<Vec<String>>>) {
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let l2 = Arc::clone(&log);
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut b_tries = 0;
+            loop {
+                let Ok((s, _)) = l.accept().await else { return };
+                let (r, mut w) = s.into_split();
+                let mut r = BufReader::new(r).lines();
+                while let Ok(Some(line)) = r.next_line().await {
+                    l2.lock().unwrap().push(line.clone());
+                    if line.starts_with("NICK") {
+                        w.write_all(b":s 001 me :hi\r\n").await.unwrap();
+                    } else if line == "JOIN #a sesame" {
+                        w.write_all(b":me!u@h JOIN #a\r\n").await.unwrap();
+                    } else if line.starts_with("JOIN #a") {
+                        w.write_all(b":s 475 me #a :Cannot join channel (+k)\r\n")
+                            .await
+                            .unwrap();
+                    } else if line == "JOIN #b" {
+                        b_tries += 1;
+                        if b_tries == 1 {
+                            w.write_all(b":s 477 me #b :You need a registered nick\r\n")
+                                .await
+                                .unwrap();
+                        } else {
+                            w.write_all(b":me!u@h JOIN #b\r\n").await.unwrap();
+                        }
+                    }
+                }
+            }
+        });
+        (port, log)
+    }
+
+    fn fussy_config(port: u16, key: &str, extra: &str) -> Server {
+        let ch = |n: &str, k: &str| {
+            format!(
+                r##"{{"name":"{n}"{k},"search":{{"reply":"channel"}},"result_pattern":"(?P<pack>\\d+) (?P<size>\\S+) (?P<name>.+)"}}"##
+            )
+        };
+        let json = format!(
+            r#"{{"download_dir":"d","servers":[{{"id":"t","host":"127.0.0.1","port":{port},"nick":"me",{extra}"channels":[{},{}]}}]}}"#,
+            ch("#a", key),
+            ch("#b", "")
+        );
+        Config::parse(&json).unwrap().servers.remove(0)
+    }
+
+    async fn wait_status(
+        h: &ServerHandle,
+        what: &str,
+        f: impl Fn(&ServerStatus) -> bool,
+    ) -> ServerStatus {
+        let rx = h.status.clone();
+        for _ in 0..100 {
+            let s = rx.borrow().clone();
+            if f(&s) {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timeout waiting for {what}: {:?}", rx.borrow());
+    }
+
+    #[tokio::test]
+    async fn channel_key_perform_lines_and_join_retry() {
+        let (port, log) = fussy_server().await;
+        let srv = fussy_config(
+            port,
+            r#","key":"sesame""#,
+            r#""perform":["MODE me +x","PRIVMSG HostServ :ON"],"join_delay_ms":100,"join_retry_secs":1,"#,
+        );
+        let hub = Hub::start(&[srv], &no_accounts());
+        let h = hub.get("t").unwrap();
+        // #a joins with its key; #b is refused (477) first and joins on the retry
+        let st = wait_status(h, "both joined", |s| {
+            s.channels.iter().all(|c| c.state == ChanState::Joined)
+        })
+        .await;
+        assert_eq!(st.state, ConnState::Connected);
+        let lines = log.lock().unwrap().clone();
+        let pos = |needle: &str| {
+            lines
+                .iter()
+                .position(|l| l == needle)
+                .unwrap_or_else(|| panic!("{needle} missing in {lines:?}"))
+        };
+        assert!(
+            pos("MODE me +x") < pos("JOIN #a sesame"),
+            "perform before join: {lines:?}"
+        );
+        assert!(pos("PRIVMSG HostServ :ON") < pos("JOIN #b"), "{lines:?}");
+        assert_eq!(
+            lines.iter().filter(|l| *l == "JOIN #b").count(),
+            2,
+            "one retry: {lines:?}"
+        );
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("JOIN #a")).count(),
+            1,
+            "no needless re-join"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_key_is_reported_and_retried_without_retry_disabled() {
+        let (port, log) = fussy_server().await;
+        let srv = fussy_config(port, r#","key":"wrong""#, r#""join_retry_secs":0,"#);
+        let hub = Hub::start(&[srv], &no_accounts());
+        let h = hub.get("t").unwrap();
+        let st = wait_status(h, "a failed", |s| s.channels[0].state == ChanState::Failed).await;
+        assert!(
+            st.channels[0].error.as_deref().unwrap().contains("475"),
+            "{st:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        let n = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("JOIN #a"))
+            .count();
+        assert_eq!(n, 1, "join_retry_secs=0 means no retry");
     }
 }

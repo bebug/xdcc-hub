@@ -33,6 +33,11 @@ authentication: do not expose it to the network unprotected.
   `channels[]` with `search.command` (optional, default `!s {query}`; `{query}` is replaced), `search.reply`
   (`channel` | `notice` | `private`) and `result_pattern` (a regex with the groups `pack`, `size`, `name`).
   Optional per channel: `search.match_query` (keep only results containing all query words; off by default).
+- Joining: `channels[].key` (channel password, `JOIN #chan key`), `perform` (raw IRC lines sent after
+  login and before joining, e.g. `"MODE mynick +x"` or `"PRIVMSG HostServ :ON"`; not logged),
+  `join_delay_ms` (pause before joining, e.g. until a vHost is active) and `join_retry_secs`
+  (default 60, 0 = off: channels that are not joined because of invite-only/ban/registered-only/
+  wrong key/kick are re-tried; the UI shows the reason meanwhile).
 - `search`: `first_wait_ms`, `idle_ms`, `max_ms`, `max_queued` (live search timing and queue limit;
   the search after the `max_queued`-th is refused immediately with HTTP 429) and `max_results`
   (results kept per search, default 500; the UI shows a notice when the cap is hit).
