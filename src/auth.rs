@@ -135,7 +135,11 @@ pub fn classify(m: &Message) -> Option<Reply> {
     if ERR.iter().any(|w| text.contains(w)) {
         return Some(Reply::Err(m.params.last()?.clone()));
     }
-    OK.iter().any(|w| text.contains(w)).then_some(Reply::Ok)
+    // "Nickname foo registered." (Anope/Atheme variants) - but not "This nickname is registered and protected"
+    let just_registered = text.contains("registered")
+        && !text.contains("is registered")
+        && !text.contains("protected");
+    (just_registered || OK.iter().any(|w| text.contains(w))).then_some(Reply::Ok)
 }
 
 /// Wait for NickServ's verdict. Every NickServ message is logged (with the password blanked out),
@@ -199,13 +203,21 @@ pub async fn authenticate(
         let reg =
             register_message(auth, &account, &password)?.context("register_command missing")?;
         c.send(&reg).await?;
-        return match wait_reply(c, wait, &password).await? {
+        match wait_reply(c, wait, &password).await? {
             Reply::Ok => {
                 store.lock().unwrap().mark_registered(server_id)?;
-                Ok(AuthState::Registered)
+                return Ok(AuthState::Registered);
+            }
+            // an earlier run registered the nick but did not see the answer: our saved password
+            // is the right one, so just log in
+            Reply::Err(e) if e.to_lowercase().contains("already") => {
+                tracing::info!(
+                    "nick already registered (earlier run), identifying with the saved password"
+                );
+                store.lock().unwrap().mark_registered(server_id)?;
             }
             Reply::Err(e) => bail!("server '{server_id}': REGISTER failed: {e}"),
-        };
+        }
     }
 
     let id = identify_message(auth, &account, &password)?.context("identify message")?;
@@ -318,6 +330,38 @@ mod tests {
     #[test]
     fn classify_nickserv_replies() {
         let p = |l: &str| Message::parse(l).unwrap();
+        // real transcript of a network that requires registered nicks (REGISTER <password> <email>)
+        for ok in [
+            ":NickServ!NickServ@s NOTICE me :Nickname me registered.",
+            ":NickServ!NickServ@s NOTICE me :Nickname Me registered.",
+        ] {
+            assert_eq!(classify(&p(ok)), Some(Reply::Ok), "{ok}");
+        }
+        // the password line that follows is neither OK nor error (and must not be mistaken for one)
+        assert_eq!(
+            classify(&p(
+                ":NickServ!NickServ@s NOTICE me :Your password is secret - remember this for later use."
+            )),
+            None
+        );
+        assert_eq!(
+            classify(&p(
+                ":NickServ!NickServ@s NOTICE me :This nickname is registered and protected."
+            )),
+            None
+        );
+        assert!(matches!(
+            classify(&p(
+                ":NickServ!NickServ@s NOTICE me :Nickname me is already registered."
+            )),
+            Some(Reply::Err(_))
+        ));
+        assert!(matches!(
+            classify(&p(
+                ":NickServ!NickServ@s NOTICE me :Nickname me is not registered."
+            )),
+            Some(Reply::Err(_))
+        ));
         assert_eq!(
             classify(&p(":NickServ!NickServ@s NOTICE me :Account created")),
             Some(Reply::Ok)
@@ -408,5 +452,112 @@ mod tests {
         ergo.kill().unwrap();
         ergo.wait().unwrap();
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Fake network: answers REGISTER/IDENTIFY with the given NickServ lines. Returns its address
+    /// and a receiver of the commands it saw.
+    async fn fake_net(
+        on_register: &'static [&'static str],
+        on_identify: &'static [&'static str],
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let mut nick = String::from("me");
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(n) = line.strip_prefix("NICK ") {
+                    nick = n.to_string();
+                } else if line.starts_with("USER ") {
+                    w.write_all(format!(":srv 001 {nick} :welcome\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if line.starts_with("PRIVMSG NickServ :") {
+                    let _ = tx.send(line.clone());
+                    let answers = if line.contains("REGISTER") {
+                        on_register
+                    } else {
+                        on_identify
+                    };
+                    for a in answers {
+                        let a = a.replace("{nick}", &nick);
+                        w.write_all(
+                            format!(":NickServ!NickServ@services NOTICE {nick} :{a}\r\n")
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+            }
+        });
+        (addr, rx)
+    }
+
+    fn register_auth() -> Auth {
+        Auth {
+            method: "nickserv".into(),
+            auto_register: true,
+            register_command: Some("PRIVMSG NickServ :REGISTER {password} {email}".into()),
+            email: Some("hub@example.invalid".into()),
+            wait_for_identify_ms: Some(2000),
+            ..Auth::default()
+        }
+    }
+
+    fn temp_store(tag: &str) -> Mutex<AccountStore> {
+        let p = std::env::temp_dir().join(format!("xh-auth-{tag}-{}.json", std::process::id()));
+        std::fs::remove_file(&p).ok();
+        Mutex::new(AccountStore::open(&p).unwrap())
+    }
+
+    #[tokio::test]
+    async fn registration_with_the_answer_of_a_real_network_succeeds() {
+        // answers copied from a network that requires registered nicks
+        let (addr, mut seen) = fake_net(
+            &[
+                "Nickname {nick} registered.",
+                "Your password is SECRET - remember this for later use.",
+            ],
+            &[],
+        )
+        .await;
+        let store = temp_store("reg");
+        let mut c = Client::connect(&addr, &["hubnick".to_string()])
+            .await
+            .unwrap();
+        let r = authenticate(&mut c, "net", &register_auth(), &store)
+            .await
+            .unwrap();
+        assert_eq!(r, AuthState::Registered);
+        assert!(seen.recv().await.unwrap().contains("REGISTER"));
+        assert!(store.lock().unwrap().get("net").unwrap().registered);
+    }
+
+    #[tokio::test]
+    async fn a_nick_registered_by_an_earlier_run_is_identified_instead() {
+        let (addr, mut seen) = fake_net(
+            &["Nickname {nick} is already registered."],
+            &["You are now identified for {nick}."],
+        )
+        .await;
+        let store = temp_store("again");
+        let mut c = Client::connect(&addr, &["hubnick".to_string()])
+            .await
+            .unwrap();
+        let r = authenticate(&mut c, "net", &register_auth(), &store)
+            .await
+            .unwrap();
+        assert_eq!(r, AuthState::Identified);
+        assert!(seen.recv().await.unwrap().contains("REGISTER"));
+        assert!(seen.recv().await.unwrap().contains("IDENTIFY"));
+        assert!(
+            store.lock().unwrap().get("net").unwrap().registered,
+            "remembered for the next start"
+        );
     }
 }
