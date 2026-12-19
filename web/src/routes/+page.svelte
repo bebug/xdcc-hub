@@ -31,6 +31,7 @@
   let downloads = $state({});
   let servers = $state({});
   const conn = $derived(overallLevel(servers));
+  let connOpen = $state(false); // phones: the server list is collapsed until tapped
 
   async function search(e) {
     e.preventDefault();
@@ -156,11 +157,15 @@
       <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"></circle><path d="M8 1.5a6.5 6.5 0 0 1 0 13z" fill="currentColor"></path></svg>
     </button>
   </div>
-  <section class="conn" aria-label="Connections" data-level={conn}>
+  <section class="conn" class:open={connOpen} aria-label="Connections" data-level={conn}>
+    <button type="button" class="conn-toggle" aria-expanded={connOpen} aria-controls="server-list" onclick={() => (connOpen = !connOpen)}>
+      <span class="dot {conn}" aria-hidden="true"></span> Connections
+      <span class="chev" aria-hidden="true">{connOpen ? '▴' : '▾'}</span>
+    </button>
     {#if !Object.keys(servers).length}
       <p class="muted">Loading connection status…</p>
     {/if}
-    <ul class="servers">
+    <ul class="servers" id="server-list">
       {#each Object.values(servers) as s (s.id)}
         <li class="srv">
           <span class="dot {serverLevel(s)}" aria-hidden="true"></span>
@@ -357,6 +362,51 @@
   .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); animation: pulse 1.2s ease-in-out infinite; } .dot.err { background: var(--err); }
   @keyframes pulse { 50% { opacity: 0.35; } }
   @media (prefers-reduced-motion: reduce) { .dot.warn { animation: none; } }
+  .conn-toggle { display: none; } /* desktop: the list is always shown */
+  /* ---- phones ---- */
+  @media (max-width: 640px) {
+    .top { position: static; }
+    .bar { flex-wrap: wrap; padding: 0.6rem 0.75rem; gap: 0.5rem; }
+    h1 { flex: 1; font-size: 1.05rem; }
+    form { order: 3; flex: 1 1 100%; }
+    .conn { padding: 0 0.75rem 0.6rem; }
+    .conn-toggle { display: flex; align-items: center; gap: 0.5rem; width: 100%; text-align: left; font-size: 0.9rem; }
+    .conn-toggle .chev { margin-left: auto; color: var(--muted); }
+    .conn:not(.open) .servers, .conn:not(.open) .muted { display: none; }
+    .servers { margin-top: 0.5rem; flex-direction: column; }
+    .why { max-width: none; white-space: normal; }
+    main { padding: 0 0.75rem; margin: 0.75rem auto; padding-bottom: env(safe-area-inset-bottom); }
+    .toolbar { gap: 0.5rem; }
+    .chips { flex-wrap: nowrap; overflow-x: auto; width: 100%; padding-bottom: 0.25rem; -webkit-overflow-scrolling: touch; }
+    .chip { flex: none; }
+    .filter { flex: 1 1 100%; }
+    .filter input { width: 100%; min-width: 0; font-size: 1rem; }
+    .shown { flex: 1; }
+    /* results: one card per hit instead of a seven column table */
+    .scroll { max-height: none; overflow: visible; border: 0; margin-top: 0.5rem; }
+    .scroll table, .scroll tbody { display: block; }
+    caption, thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    tr { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.6rem; margin: 0.5rem 0; padding: 0.7rem 0.75rem; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); }
+    td { display: block; padding: 0; border: 0; }
+    td:nth-child(1) { flex: 0 0 auto; }
+    td.name { flex: 1 1 calc(100% - 2rem); font-weight: 600; }
+    td:nth-child(3) { margin-left: 1.9rem; }
+    td:last-child { flex: 1 1 100%; margin-top: 0.3rem; }
+    td:last-child button { width: 100%; }
+    tbody tr:hover { background: var(--card); }
+    .dl-meta { gap: 0.4rem 0.8rem; }
+    .dl-head { flex-wrap: wrap; gap: 0.25rem 1rem; }
+    .toasts { left: 0.75rem; right: 0.75rem; bottom: calc(0.75rem + env(safe-area-inset-bottom)); }
+  }
+  /* touch screens: finger sized targets (and 16px inputs so iOS does not zoom in) */
+  @media (pointer: coarse) {
+    button, select, input[type='search'] { min-height: 44px; }
+    input[type='search'] { font-size: 1rem; }
+    .chip { min-height: 40px; }
+    .dl-meta a { display: inline-flex; align-items: center; min-height: 44px; }
+    .icon { width: 2.8rem; }
+  }
+
   .progress { margin: 0.25rem 0 0.5rem; color: var(--muted); font-size: 0.85rem; }
   .notices { margin: 0 0 0.75rem; padding-left: 1.1rem; color: var(--warn); font-size: 0.8rem; }
   .note { color: var(--warn); font-size: 0.8rem; }

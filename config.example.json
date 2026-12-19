@@ -77,5 +77,6 @@
     "max_parallel_downloads": 8,
     "resume": true,
     "resume_wait_secs": 10
-  }
+  },
+  "bind": "127.0.0.1:8080"
 }

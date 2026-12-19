@@ -15,6 +15,19 @@ pub struct Config {
     pub search: SearchSettings,
     #[serde(default)]
     pub download: DownloadSettings,
+    /// Address to listen on, e.g. `0.0.0.0:8080` (reachable from other devices) or `127.0.0.1:8080`.
+    /// The command line argument wins; default `127.0.0.1:8080`.
+    #[serde(default)]
+    pub bind: Option<String>,
+    /// Announce the app as `<name>.local` on the local network (multicast DNS).
+    #[serde(default)]
+    pub mdns: Option<Mdns>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Mdns {
+    /// Host label, e.g. `xdcc` -> `http://xdcc.local:8080`.
+    pub name: String,
 }
 
 /// Download behaviour (optional in the JSON file).
@@ -296,6 +309,19 @@ impl Config {
         let bad = |m: String| Err(ConfigError::Invalid(m));
         if self.servers.is_empty() {
             return bad("no servers configured".into());
+        }
+        if let Some(m) = &self.mdns
+            && !crate::mdns::valid_name(&m.name)
+        {
+            return bad(format!(
+                "mdns.name '{}' must be a DNS label: a-z, 0-9 and '-' (max 63 characters)",
+                m.name
+            ));
+        }
+        if let Some(b) = &self.bind
+            && b.parse::<std::net::SocketAddr>().is_err()
+        {
+            return bad(format!("bind '{b}' must look like 0.0.0.0:8080"));
         }
         let t = &self.search;
         if t.first_wait_ms == 0
@@ -595,5 +621,28 @@ mod tests {
                 "{zero}=0 must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn bind_and_mdns_are_validated() {
+        let mk = |extra: &str| {
+            format!(
+                r##"{{"download_dir":"d"{extra},"servers":[{{"id":"a","host":"h","port":1,"nick":"n",
+                "channels":[{{"name":"#a","search":{{"reply":"channel"}},
+                "result_pattern":"(?P<pack>\\d+) (?P<size>\\S+) (?P<name>.+)"}}]}}]}}"##
+            )
+        };
+        let c = Config::parse(&mk(r#","bind":"0.0.0.0:8080","mdns":{"name":"xdcc"}"#)).unwrap();
+        assert_eq!(c.bind.as_deref(), Some("0.0.0.0:8080"));
+        assert_eq!(c.mdns.unwrap().name, "xdcc");
+        let c = Config::parse(&mk("")).unwrap();
+        assert!(c.bind.is_none() && c.mdns.is_none());
+        assert!(Config::parse(&mk(r#","bind":"8080""#)).is_err());
+        assert!(
+            Config::parse(&mk(r#","bind":"localhost:8080""#)).is_err(),
+            "IP:port only"
+        );
+        assert!(Config::parse(&mk(r#","mdns":{"name":"xdcc.local"}"#)).is_err());
+        assert!(Config::parse(&mk(r#","mdns":{"name":"Has Space"}"#)).is_err());
     }
 }

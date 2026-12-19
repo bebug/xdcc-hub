@@ -890,6 +890,8 @@ mod tests {
             .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
             .unwrap();
         let st = AppState::new(Config {
+            bind: None,
+            mdns: None,
             download_dir: dir.display().to_string(),
             servers: vec![],
             search: Default::default(),
@@ -951,6 +953,8 @@ mod tests {
             .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
             .unwrap();
         let mut cfg = Config {
+            bind: None,
+            mdns: None,
             download_dir: dir.display().to_string(),
             servers: vec![],
             search: Default::default(),
@@ -970,6 +974,8 @@ mod tests {
     #[tokio::test]
     async fn too_many_active_downloads_are_refused_with_429() {
         let st = AppState::new(Config {
+            bind: None,
+            mdns: None,
             download_dir: "d".into(),
             servers: vec![],
             search: Default::default(),
@@ -1021,6 +1027,8 @@ mod tests {
 
     pub fn empty_state() -> AppState {
         AppState::new(Config {
+            bind: None,
+            mdns: None,
             download_dir: "d".into(),
             servers: vec![],
             search: Default::default(),
@@ -1380,6 +1388,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xh-apiq-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let st = AppState::new(Config {
+            bind: None,
+            mdns: None,
             download_dir: dir.display().to_string(),
             servers: vec![crate::supervisor::tests::server_json(port, "me", &["#a"])],
             search: Default::default(),
@@ -1438,6 +1448,8 @@ mod tests {
     #[tokio::test]
     async fn search_results_are_capped_deduped_and_flagged() {
         let mut cfg = Config {
+            bind: None,
+            mdns: None,
             download_dir: "d".into(),
             servers: vec![],
             search: Default::default(),

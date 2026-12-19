@@ -24,6 +24,23 @@ cp config.example.json config.json   # adjust: servers, channels, nick, ...
 Then open `http://127.0.0.1:8080`. By default the server binds to localhost only. There is no
 authentication: do not expose it to the network unprotected.
 
+### Use it from a phone on your home network
+
+Add to `config.json`:
+
+```json
+"bind": "0.0.0.0:8080",
+"mdns": { "name": "xdcc" }
+```
+
+The app then listens on all interfaces and announces itself via multicast DNS, so the phone (same
+Wi-Fi) can open `http://xdcc.local:8080`. The responder is built in (no avahi or root needed) and
+works next to an existing avahi/Bonjour daemon. iPhones/Macs/Linux resolve `.local` names out of the
+box; some Android versions do not: use the printed IP address (`http://192.168.x.y:8080`) there.
+Port 80 would need privileges, so the URL keeps its port. Anyone on that network can use the app (there
+is still no login), so do this only on a network you trust. The UI is responsive: on phones the
+results become cards, the server list folds away, and buttons are finger sized.
+
 ## Configuration (short version)
 
 `config.example.json` shows all fields. The important ones:
