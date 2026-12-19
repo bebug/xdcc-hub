@@ -8,6 +8,7 @@ mod irc;
 mod livesearch;
 mod search;
 mod supervisor;
+mod transfer;
 
 fn main() {
     println!("xdcc-hub");
