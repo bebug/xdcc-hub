@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { pct, formatBytes, parseDownloadEvent, applyEvent, newestFirst } from './format.js';
+import { parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel, pct, formatBytes, parseDownloadEvent, applyEvent, newestFirst } from './format.js';
 
 describe('pct', () => {
   it('berechnet Prozent', () => expect(pct({ received: 1, total: 4 })).toBe(25));
@@ -82,5 +82,54 @@ describe('Speed/ETA', () => {
     expect(statusClass('failed')).toBe('err');
     expect(statusClass('cancelled')).toBe('warn');
     expect(statusClass('downloading')).toBe('run');
+  });
+});
+
+describe('Verbindungsstatus', () => {
+  const ch = (name, state, error = null) => ({ name, state, error });
+  const srv = (state, channels, extra = {}) => ({ id: 'local', state, error: null, channels, reconnects: 0, ...extra });
+
+  it('parseStatusEvent', () => {
+    expect(parseStatusEvent('{"id":"a","channels":[]}')).toEqual({ id: 'a', channels: [] });
+    expect(parseStatusEvent('{"id":1,"channels":[]}')).toBeNull();
+    expect(parseStatusEvent('{"id":"a"}')).toBeNull();
+    expect(parseStatusEvent('kaputt')).toBeNull();
+  });
+
+  it('applyStatus ersetzt pro Server, ohne zu mutieren', () => {
+    const a = applyStatus({}, srv('connecting', []));
+    const b = applyStatus(a, srv('connected', []));
+    expect(a.local.state).toBe('connecting');
+    expect(b.local.state).toBe('connected');
+  });
+
+  it('channelLevel/channelText', () => {
+    expect(channelLevel(ch('#a', 'joined'))).toBe('ok');
+    expect(channelLevel(ch('#a', 'pending'))).toBe('warn');
+    expect(channelLevel(ch('#a', 'failed'))).toBe('err');
+    expect(channelText(ch('#a', 'joined'))).toBe('verbunden');
+    expect(channelText(ch('#a', 'failed', '474: Cannot join (+b)'))).toBe('Fehler: 474: Cannot join (+b)');
+  });
+
+  it('serverLevel: schlechtester Zustand gewinnt', () => {
+    expect(serverLevel(srv('connected', [ch('#a', 'joined'), ch('#b', 'joined')]))).toBe('ok');
+    expect(serverLevel(srv('connected', [ch('#a', 'joined'), ch('#b', 'pending')]))).toBe('warn');
+    expect(serverLevel(srv('connected', [ch('#a', 'joined'), ch('#b', 'failed', 'x')]))).toBe('err');
+    expect(serverLevel(srv('connecting', []))).toBe('warn');
+    expect(serverLevel(srv('disconnected', [ch('#a', 'failed')]))).toBe('err');
+  });
+
+  it('serverText mit Fehler und Reconnects', () => {
+    expect(serverText(srv('connected', []))).toBe('verbunden');
+    expect(serverText(srv('disconnected', [], { error: 'connection refused' }))).toBe('getrennt: connection refused');
+    expect(serverText(srv('connected', [], { reconnects: 2 }))).toBe('verbunden (2 Wiederholungen)');
+  });
+
+  it('overallLevel', () => {
+    expect(overallLevel({})).toBe('warn');
+    const ok = srv('connected', [ch('#a', 'joined')]);
+    expect(overallLevel({ a: ok })).toBe('ok');
+    expect(overallLevel({ a: ok, b: srv('disconnected', []) })).toBe('err');
+    expect(overallLevel({ a: ok, b: srv('connecting', []) })).toBe('warn');
   });
 });

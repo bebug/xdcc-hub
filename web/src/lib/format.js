@@ -107,3 +107,54 @@ export function statusClass(status) {
   if (status === 'queued' || status === 'waiting' || status === 'cancelled') return 'warn';
   return 'run';
 }
+
+/** Parst die Daten eines SSE-`status`-Events (ServerStatus); null bei kaputtem JSON / fehlender id. */
+export function parseStatusEvent(data) {
+  try {
+    const s = JSON.parse(data);
+    return s && typeof s.id === 'string' && Array.isArray(s.channels) ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Status-Store: server-id -> ServerStatus (immutabel). */
+export function applyStatus(store, s) {
+  return { ...store, [s.id]: s };
+}
+
+/** Ampel eines Channels: ok (joined), warn (pending), err (failed). */
+export function channelLevel(c) {
+  return c.state === 'joined' ? 'ok' : c.state === 'pending' ? 'warn' : 'err';
+}
+
+/** Ampel + Text für einen Channel; bei Fehlern mit dem Grund. */
+export function channelText(c) {
+  const label = { joined: 'verbunden', pending: 'tritt bei…', failed: 'Fehler' }[c.state] ?? c.state;
+  return c.error && c.state === 'failed' ? `${label}: ${c.error}` : label;
+}
+
+/** Ampel eines Servers: err wenn getrennt, warn beim Verbinden/Beitreten, err bei fehlgeschlagenen Channels. */
+export function serverLevel(s) {
+  if (s.state === 'disconnected') return 'err';
+  if (s.state === 'connecting') return 'warn';
+  const levels = s.channels.map(channelLevel);
+  if (levels.includes('err')) return 'err';
+  return levels.includes('warn') ? 'warn' : 'ok';
+}
+
+/** Text für den Server: Zustand, ggf. Fehler und Anzahl Reconnects. */
+export function serverText(s) {
+  const base = { connecting: 'verbindet…', connected: 'verbunden', disconnected: 'getrennt' }[s.state] ?? s.state;
+  const err = s.error && s.state === 'disconnected' ? `: ${s.error}` : '';
+  const rc = s.reconnects > 0 ? ` (${s.reconnects} Wiederholungen)` : '';
+  return base + err + rc;
+}
+
+/** Schlechteste Ampel über alle Server ('err' > 'warn' > 'ok'); 'warn' solange noch nichts bekannt ist. */
+export function overallLevel(store) {
+  const all = Object.values(store);
+  if (!all.length) return 'warn';
+  const lv = all.map(serverLevel);
+  return lv.includes('err') ? 'err' : lv.includes('warn') ? 'warn' : 'ok';
+}

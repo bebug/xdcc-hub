@@ -7,17 +7,44 @@
       "port": 6667,
       "tls": false,
       "nick": "e2etester",
-      "alt_nicks": ["e2etester_", "e2etester__"],
-      "auth": { "method": "none" },
+      "alt_nicks": [
+        "e2etester_",
+        "e2etester__"
+      ],
+      "auth": {
+        "method": "none"
+      },
       "channels": [
         {
           "name": "#movies",
-          "search": { "command": "@find {query}", "reply": "channel" },
+          "search": {
+            "command": "@find {query}",
+            "reply": "channel"
+          },
           "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
         },
         {
           "name": "#music",
-          "search": { "command": "@find {query}", "reply": "channel" },
+          "search": {
+            "command": "@find {query}",
+            "reply": "channel"
+          },
+          "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
+        }
+      ]
+    },
+    {
+      "id": "offline",
+      "host": "127.0.0.1",
+      "port": 6699,
+      "nick": "hubdown",
+      "channels": [
+        {
+          "name": "#x",
+          "search": {
+            "command": "@find {query}",
+            "reply": "channel"
+          },
           "result_pattern": "xdcc send #(?P<pack>\\d+)\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+)$"
         }
       ]

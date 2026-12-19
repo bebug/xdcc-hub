@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, chipKey, chipCounts, filterSort, sample, etaSeconds, formatEta, formatBytes, statusClass } from '../lib/format.js';
+  import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, chipKey, chipCounts, filterSort, sample, etaSeconds, formatEta, formatBytes, statusClass, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel } from '../lib/format.js';
 
   let searched = $state(false);
   let lastQuery = $state('');
@@ -21,6 +21,8 @@
   let searching = $state(false);
   let error = $state('');
   let downloads = $state({});
+  let servers = $state({});
+  const conn = $derived(overallLevel(servers));
 
   async function search(e) {
     e.preventDefault();
@@ -109,6 +111,10 @@
       const d = parseDownloadEvent(ev.data);
       if (d) { downloads = applyEvent(downloads, d); track(d); }
     });
+    es.addEventListener('status', (ev) => {
+      const st = parseStatusEvent(ev.data);
+      if (st) servers = applyStatus(servers, st);
+    });
     return () => es.close();
   });
 </script>
@@ -125,6 +131,28 @@
     </form>
     <button type="button" class="icon" onclick={toggleTheme} aria-label="Farbschema wechseln" title="Farbschema wechseln">◐</button>
   </div>
+  <section class="conn" aria-label="Verbindungen" data-level={conn}>
+    {#if !Object.keys(servers).length}
+      <p class="muted">Verbindungsstatus wird geladen…</p>
+    {/if}
+    <ul class="servers">
+      {#each Object.values(servers) as s (s.id)}
+        <li class="srv">
+          <span class="dot {serverLevel(s)}" aria-hidden="true"></span>
+          <strong>{s.id}</strong>
+          <span class="state {serverLevel(s)}">{serverText(s)}</span>
+          <ul class="chans">
+            {#each s.channels as c (c.name)}
+              <li class="ch" title={channelText(c)}>
+                <span class="dot {channelLevel(c)}" aria-hidden="true"></span>{c.name}<span class="sr">: {channelText(c)}</span>
+                {#if s.state === 'connected' && c.state === 'failed' && c.error}<span class="why">{c.error}</span>{/if}
+              </li>
+            {/each}
+          </ul>
+        </li>
+      {/each}
+    </ul>
+  </section>
 </header>
 
 <main>
@@ -263,4 +291,16 @@
   .skeleton i { display: block; height: 2.2rem; border-radius: var(--radius); background: var(--card); animation: pulse 1.2s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: 0.4; } }
   @media (max-width: 40rem) { .bar { flex-wrap: wrap; } form { order: 3; flex-basis: 100%; } }
+  .conn { max-width: 64rem; margin: 0 auto; padding: 0 1rem 0.6rem; font-size: 0.8rem; color: var(--muted); }
+  .conn .muted { margin: 0; }
+  .servers, .chans { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.4rem 1rem; }
+  .srv { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.6rem; }
+  .srv strong { color: var(--text); font-weight: 600; }
+  .state.ok { color: var(--ok); } .state.warn { color: var(--warn); } .state.err { color: var(--err); }
+  .ch { display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.1rem 0.5rem; border: 1px solid var(--border); border-radius: 999px; font-family: var(--mono); }
+  .why { color: var(--err); font-family: var(--font); max-width: 24rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dot { display: inline-block; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); animation: pulse 1.2s ease-in-out infinite; } .dot.err { background: var(--err); }
+  @keyframes pulse { 50% { opacity: 0.35; } }
+  @media (prefers-reduced-motion: reduce) { .dot.warn { animation: none; } }
 </style>
