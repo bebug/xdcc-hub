@@ -255,6 +255,32 @@ mod tests {
         );
         assert_eq!(z(" ________________________________________________"), None);
 
+        // scenep2p: TS-Search answers by notice, the bot name has pipes ("TS-APP|TW|REN")
+        let sp = |l| hit(parse("scenep2p", "#The.Lounge", "TS-Search", l));
+        assert_eq!(
+            sp(
+                "( 2x [709M] Avengers.Assemble.S01E09.720p.WEB.H264-BRAVERY.mkv ) ( /msg TS-APP|TW|REN xdcc send #4400 ) ( Used: 0/10 Avg: 0KB/s )"
+            ),
+            t(
+                "TS-APP|TW|REN",
+                4400,
+                "709M",
+                "Avengers.Assemble.S01E09.720p.WEB.H264-BRAVERY.mkv"
+            )
+        );
+        assert_eq!(
+            sp(
+                "( 2x [244M] Avengers.Assemble.S01E18.1080p.HEVC.x265-MeGusta.mkv ) ( /msg TS-APP|TW|REN xdcc send #846 ) ( Used: 0/10 Avg: 0KB/s )"
+            ),
+            t(
+                "TS-APP|TW|REN",
+                846,
+                "244M",
+                "Avengers.Assemble.S01E18.1080p.HEVC.x265-MeGusta.mkv"
+            )
+        );
+        assert_eq!(sp("No results found for 'xyz'"), None);
+
         // abjects: databeast and BotReign (bot names with | and no #)
         let b = |l| hit(parse("abjects", "#beast-chat", "databeast", l));
         assert_eq!(
