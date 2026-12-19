@@ -371,14 +371,15 @@ pub(crate) mod tests {
     }
 
     fn spawn_ergo() -> std::process::Child {
-        let dir = format!("{}/rust-lab/testenv/ergo2", std::env::var("HOME").unwrap());
+        // created by testenv/setup.sh
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testenv/.ergo/second");
         std::process::Command::new("./ergo")
             .args(["run", "--conf", "ircd.yaml"])
             .current_dir(dir)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .expect("start ergo (testenv/ergo2)")
+            .expect("start ergo: run testenv/setup.sh first")
     }
 
     /// Own Ergo on :6668. Kill + restart it; status must show Disconnected, then Joined again.

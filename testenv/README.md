@@ -1,0 +1,46 @@
+# Local test bed
+
+A throw-away IRC network with fake XDCC bots, so the app can be developed and tested without real
+networks. Everything it downloads or generates goes to `testenv/.ergo/` and `testenv/.logs/`
+(git-ignored). Linux only (the setup script downloads the Linux build of Ergo). Needs `bash`, `curl`,
+`tar`, `openssl`, `python3`.
+
+```bash
+testenv/setup.sh            # once: downloads Ergo (pinned version, sha256-checked), creates instances
+testenv/start-testbed.sh    # IRC on 127.0.0.1:6667 (plain) and :6697 (TLS), plus the bots
+testenv/start-testbed.sh lan   # same, reachable from other machines (trusted network only, no auth)
+testenv/start-testbed.sh stop
+python3 testenv/smoke.py    # sanity check: search + DCC download of 4,000,000 bytes
+```
+
+## What runs
+
+- **Ergo** (ircd), instance `main`: `127.0.0.1:6667` plain, `127.0.0.1:6697` TLS with a self-signed
+  certificate (`.ergo/main/fullchain.pem`, no `CA:TRUE`, so it works as `tls_ca_file`), fakelag off.
+- Instance `second` (`:6668`, plain, fakelag on) is started by the ignored live tests in `src/`
+  (`cargo test -- --ignored --test-threads=1`); it is not part of `start-testbed.sh`.
+- **`xdccbot.py NICK #channel`**: a tiny XDCC bot. Generated files are deterministic and created on the
+  fly, nothing big is stored. Search triggers in the channel: `!s`, `!xdccfind`, `@find`, `@search`,
+  `!search`. Private: `xdcc send #N` -> DCC SEND.
+
+| Bot | Channel | Purpose |
+|---|---|---|
+| MovieBot | `#movies` | Big.Buck.Bunny, Sintel, Tears of Steel (12-24 MB) |
+| MusicBot | `#music` | Big.Band..., 4 MB files |
+| QueueBot | `#queue` | answers "queued, position N" first (`XDCC_QUEUE_DELAY=3`) |
+| PassiveBot | `#passive` | offers passive/reverse DCC (`XDCC_PASSIVE=1`) |
+| BulkBot | `#bulk` | 80 hits for "bulk" (UI scroll/filter tests) |
+
+Bot environment variables: `XDCC_RATE` (bytes/s throttle, e.g. for cancel tests), `XDCC_REPLY=notice|private`
+(reply mode), `XDCC_QUEUE_DELAY`, `XDCC_PASSIVE=1`, `XDCC_DCC_IP` (address offered in DCC SEND, set by `lan`).
+
+## Use it with the app
+
+`web/e2e/testbed.config.json` is a ready-made app config for this test bed (the Playwright tests use it):
+
+```bash
+cargo run --release -- web/e2e/testbed.config.json 127.0.0.1:8080
+```
+
+For TLS use `"port": 6697, "tls": true, "tls_ca_file": "<repo>/testenv/.ergo/main/fullchain.pem"`.
+Logs: `testenv/.logs/`.

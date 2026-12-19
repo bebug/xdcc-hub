@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Minimal local XDCC test bot. Usage: xdccbot.py NICK #channel [pack-prefix]
+Commands (channel):  @find <term>   -> bot replies with matching packs (PRIVMSG to channel)
+Commands (private):  xdcc send #N   -> bot offers the file via DCC SEND (active DCC)
+Files are generated on the fly (deterministic pseudo-random bytes)."""
+import socket, sys, struct, threading, time, hashlib
+
+NICK, CHAN = sys.argv[1], sys.argv[2]
+import os
+HOST, PORT = os.environ.get("IRC_HOST", "127.0.0.1"), int(os.environ.get("IRC_PORT", "6667"))
+DCC_IP = os.environ.get("XDCC_DCC_IP", "127.0.0.1")  # address offered in DCC SEND (LAN mode: this host's LAN IP)
+DCC_BIND = "127.0.0.1" if DCC_IP == "127.0.0.1" else "0.0.0.0"
+# channel search triggers (any of them works): "!s big", "!xdccfind big", "@find big", "@search big", "!search big"
+TRIGGERS = ("@find ", "!s ", "!xdccfind ", "@search ", "!search ")
+PASSIVE = os.environ.get("XDCC_PASSIVE") == "1"  # offer reverse (passive) DCC
+PENDING = {}  # token -> (name, size)
+QUEUE_DELAY = float(os.environ.get("XDCC_QUEUE_DELAY", "0"))  # seconds the bot keeps us "queued"
+REPLY = os.environ.get("XDCC_REPLY", "channel")
+RATE = int(os.environ.get("XDCC_RATE", "0"))  # bytes/s; 0 = fast (default). Slow mode for cancel tests.
+CATALOG = {
+    "movies": [("Big.Buck.Bunny.2008.1080p.mkv", 24_000_000), ("Sintel.2010.720p.mkv", 12_000_000),
+               ("Tears.of.Steel.2012.1080p.mkv", 18_000_000)],
+    "bulk": [(f"Bulk.Item.{i:03d}.bin", 100_000) for i in range(1, 81)],  # 80 hits for UI tests
+    "passive": [("Passive.Test.File.bin", 3_000_000)],
+    "queue": [("Queued.Test.File.bin", 2_000_000)],
+    "music": [("Test.Artist-Demo.Album.2020.flac", 8_000_000), ("Big.Band-Live.Sessions.mp3", 4_000_000)],
+}
+files = CATALOG[next((k for k in CATALOG if k in CHAN), "movies")]
+
+
+def ip_int(ip):
+    return struct.unpack("!I", socket.inet_aton(ip))[0]
+
+
+def serve_dcc(irc, to, idx):
+    name, size = files[idx]
+    if QUEUE_DELAY:
+        irc.send(f"NOTICE {to} :You have been queued, position 1 of 1")
+        time.sleep(QUEUE_DELAY)
+    if PASSIVE:  # reverse DCC: port 0 + token, the client listens and tells us where to connect
+        token = str(len(PENDING) + 1000)
+        PENDING[token] = (name, size)
+        irc.send(f"PRIVMSG {to} :\x01DCC SEND {name} 0 0 {size} {token}\x01")
+        return
+    srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((DCC_BIND, 0)); srv.listen(1); srv.settimeout(30)
+    port = srv.getsockname()[1]
+    irc.send(f"PRIVMSG {to} :\x01DCC SEND {name} {ip_int(DCC_IP)} {port} {size}\x01")
+    try:
+        c, _ = srv.accept()
+    except socket.timeout:
+        return
+    push_data(c, name, size)
+    srv.close()
+
+
+def push_data(c, name, size):
+    seed = hashlib.sha256(name.encode()).digest()
+    sent = 0
+    while sent < size:
+        n = min(65536, size - sent)
+        c.sendall((seed * (n // 32 + 1))[:n]); sent += n
+        time.sleep(n / RATE if RATE else 0.005)  # throttle so progress is observable
+        c.settimeout(0.001)
+        try: c.recv(4096)  # drain ACKs
+        except Exception: pass
+    c.close()
+
+
+def connect_back(ip, port, name, size):
+    push_data(socket.create_connection((ip, port), timeout=10), name, size)
+
+
+class Irc:
+    def __init__(self):
+        self.s = socket.create_connection((HOST, PORT)); self.f = self.s.makefile("r", encoding="utf-8", errors="replace")
+    def send(self, l): self.s.sendall((l + "\r\n").encode())
+
+
+irc = Irc()
+irc.send(f"NICK {NICK}"); irc.send(f"USER {NICK} 0 * :XDCC test bot")
+for line in irc.f:
+    line = line.rstrip("\r\n")
+    if line.startswith("PING"): irc.send("PONG " + line.split(" ", 1)[1]); continue
+    p = line.split(" ", 3)
+    if len(p) > 1 and p[1] == "001": irc.send(f"JOIN {CHAN}")
+    if len(p) >= 4 and p[1] == "PRIVMSG":
+        who = p[0][1:].split("!")[0]; target = p[2]; msg = p[3][1:]
+        trig = next((t for t in TRIGGERS if msg.lower().startswith(t)), None)
+        if target.startswith("#") and trig:
+            term = msg[len(trig):].lower().split()
+            for i, (n, sz) in enumerate(files):
+                if all(t in n.lower() for t in term):
+                    line_txt = f"/msg {NICK} xdcc send #{i+1}  [{sz/1e6:.1f}MB] {n}"
+                    # XDCC_REPLY: channel (default) | notice | private  -> where the answer goes
+                    irc.send({"notice": f"NOTICE {who} :{line_txt}", "private": f"PRIVMSG {who} :{line_txt}"}.get(REPLY, f"PRIVMSG {target} :{line_txt}"))
+                    if len(files) > 20: time.sleep(0.01)
+        elif not target.startswith("#") and msg.startswith("\x01DCC SEND ") and PASSIVE:
+            f = msg.strip("\x01").split(" ")  # DCC SEND name ip port size token
+            if len(f) >= 7 and f[6] in PENDING:
+                name, size = PENDING.pop(f[6])
+                ip = socket.inet_ntoa(struct.pack("!I", int(f[3])))
+                threading.Thread(target=connect_back, args=(ip, int(f[4]), name, size), daemon=True).start()
+        elif not target.startswith("#") and msg.lower().startswith("xdcc send #"):
+            try:
+                idx = int(msg.split("#")[1]) - 1
+                if 0 <= idx < len(files): threading.Thread(target=serve_dcc, args=(irc, who, idx), daemon=True).start()
+            except ValueError: pass

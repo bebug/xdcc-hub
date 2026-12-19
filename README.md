@@ -70,8 +70,8 @@ cd web && npx vitest run                      # frontend logic
 cd web && npx playwright test                 # end-to-end in the browser (see web/TESTING.md)
 ```
 
-The local testbed (Ergo IRC server and test bots) lives outside the repo; its setup and commands are
-described in `PROJECT.md` (written in German).
+The local test bed (Ergo IRC server plus fake XDCC bots) is part of the repo in [`testenv/`](testenv/README.md):
+run `testenv/setup.sh` once (downloads Ergo), then `testenv/start-testbed.sh`. Nothing is tested against real networks.
 
 ## Project status
 
