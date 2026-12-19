@@ -92,6 +92,8 @@ pub struct SearchSettings {
     pub max_ms: u64,
     /// Searches running or waiting at the same time; the next one is refused immediately.
     pub max_queued: usize,
+    /// Results kept per search; further ones are dropped and the search is marked `truncated`.
+    pub max_results: usize,
 }
 
 impl Default for SearchSettings {
@@ -101,6 +103,7 @@ impl Default for SearchSettings {
             idle_ms: 5_000,
             max_ms: 45_000,
             max_queued: 10,
+            max_results: 500,
         }
     }
 }
@@ -196,8 +199,16 @@ impl Config {
             return bad("no servers configured".into());
         }
         let t = &self.search;
-        if t.first_wait_ms == 0 || t.idle_ms == 0 || t.max_ms == 0 || t.max_queued == 0 {
-            return bad("search: first_wait_ms, idle_ms, max_ms and max_queued must be > 0".into());
+        if t.first_wait_ms == 0
+            || t.idle_ms == 0
+            || t.max_ms == 0
+            || t.max_queued == 0
+            || t.max_results == 0
+        {
+            return bad(
+                "search: first_wait_ms, idle_ms, max_ms, max_queued and max_results must be > 0"
+                    .into(),
+            );
         }
         if let Err(e) = self.download.passive() {
             return bad(format!("download: {e}"));

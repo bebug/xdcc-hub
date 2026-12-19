@@ -68,6 +68,8 @@ pub struct SearchInfo {
     pub results: Vec<SearchResult>,
     /// Servers that could not be searched (not connected, no channel joined, ...).
     pub errors: Vec<ServerFailure>,
+    /// More results arrived than `search.max_results`; the extra ones were dropped.
+    pub truncated: bool,
     #[serde(skip_serializing)]
     pub owner: String,
 }
@@ -80,6 +82,7 @@ pub struct SearchEvent {
     pub state: SearchState,
     pub added: Vec<SearchResult>,
     pub errors: Vec<ServerFailure>,
+    pub truncated: bool,
     #[serde(skip_serializing)]
     pub owner: String,
 }
@@ -186,6 +189,29 @@ impl AppState {
         }
     }
 
+    /// Add a result to a search (no duplicates, capped at `search.max_results`).
+    /// Returns `(added, newly_truncated)`.
+    fn add_search_result(&self, id: u64, r: &SearchResult) -> (bool, bool) {
+        let mut map = self.searches.lock().unwrap();
+        let Some(j) = map.get_mut(&id) else {
+            return (false, false);
+        };
+        // the same bot+pack may arrive from two channels: keep one
+        if j.results
+            .iter()
+            .any(|x| x.server == r.server && x.bot == r.bot && x.pack == r.pack)
+        {
+            return (false, false);
+        }
+        if j.results.len() >= self.cfg.search.max_results {
+            let first = !j.truncated;
+            j.truncated = true;
+            return (false, first);
+        }
+        j.results.push(r.clone());
+        (true, false)
+    }
+
     fn emit_search(&self, id: u64, added: Vec<SearchResult>) {
         let map = self.searches.lock().unwrap();
         if let Some(j) = map.get(&id) {
@@ -195,6 +221,7 @@ impl AppState {
                 state: j.state,
                 added,
                 errors: j.errors.clone(),
+                truncated: j.truncated,
                 owner: j.owner.clone(),
             });
         }
@@ -219,6 +246,7 @@ impl AppState {
                 state: SearchState::Running,
                 results: vec![],
                 errors: vec![],
+                truncated: false,
                 owner,
             };
             map.insert(id, info.clone());
@@ -253,14 +281,11 @@ impl AppState {
                 tokio::select! {
                     r = rx.recv(), if results_open => match r {
                         Some(r) => {
-                            if let Some(j) = st.searches.lock().unwrap().get_mut(&id) {
-                                // same bot+pack may arrive from two servers' channels: keep one
-                                if j.results.iter().any(|x| x.server == r.server && x.bot == r.bot && x.pack == r.pack) {
-                                    continue;
-                                }
-                                j.results.push(r.clone());
+                            match st.add_search_result(id, &r) {
+                                (true, _) => st.emit_search(id, vec![r]),
+                                (false, true) => st.emit_search(id, vec![]), // carries `truncated`
+                                (false, false) => {}
                             }
-                            st.emit_search(id, vec![r]);
                         }
                         None => results_open = false,
                     },
@@ -549,6 +574,7 @@ async fn events(
                 state: j.state,
                 added: j.results.clone(),
                 errors: j.errors.clone(),
+                truncated: j.truncated,
                 owner: j.owner.clone(),
             })
             .collect()
@@ -1013,6 +1039,7 @@ mod tests {
             state: SearchState::Running,
             results: vec![],
             errors: vec![],
+            truncated: false,
             owner: owner.into(),
         }
     }
@@ -1175,6 +1202,57 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&b).unwrap();
         assert_eq!(std::fs::read(v["file"].as_str().unwrap()).unwrap(), data);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn search_results_are_capped_deduped_and_flagged() {
+        let mut cfg = Config {
+            download_dir: "d".into(),
+            servers: vec![],
+            search: Default::default(),
+            download: Default::default(),
+        };
+        cfg.search.max_results = 3;
+        let st = AppState::new(cfg);
+        st.searches
+            .lock()
+            .unwrap()
+            .insert(1, running_search(1, "windowAAAA"));
+        let hit = |n: u32, bot: &str| SearchResult {
+            server: "s".into(),
+            channel: "#a".into(),
+            bot: bot.into(),
+            pack: n,
+            size: "1MB".into(),
+            name: format!("f{n}.mkv"),
+        };
+        assert_eq!(st.add_search_result(1, &hit(1, "B")), (true, false));
+        assert_eq!(
+            st.add_search_result(1, &hit(1, "B")),
+            (false, false),
+            "duplicate"
+        );
+        assert_eq!(
+            st.add_search_result(1, &hit(1, "C")),
+            (true, false),
+            "same pack, other bot"
+        );
+        assert_eq!(st.add_search_result(1, &hit(2, "B")), (true, false));
+        assert_eq!(
+            st.add_search_result(1, &hit(3, "B")),
+            (false, true),
+            "cap hit: flagged once"
+        );
+        assert_eq!(
+            st.add_search_result(1, &hit(4, "B")),
+            (false, false),
+            "already flagged"
+        );
+        let j = st.searches.lock().unwrap().get(&1).cloned().unwrap();
+        assert_eq!(j.results.len(), 3);
+        assert!(j.truncated);
+        let v = serde_json::to_value(&j).unwrap();
+        assert_eq!(v["truncated"], true);
     }
 
     #[tokio::test]
