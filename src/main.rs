@@ -14,6 +14,7 @@ mod search;
 mod static_files;
 mod status;
 mod supervisor;
+mod tls;
 mod transfer;
 
 use anyhow::{Context, Result};

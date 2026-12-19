@@ -5,7 +5,7 @@
 use crate::accounts::AccountStore;
 use crate::auth::authenticate;
 use crate::backoff::Backoff;
-use crate::client::Client;
+use crate::client::{Client, Endpoint};
 use crate::config::Server;
 use crate::irc::Message;
 use crate::status::{ChanState, ConnState, ServerStatus};
@@ -17,6 +17,9 @@ use tokio::sync::{broadcast, mpsc, watch};
 #[derive(Debug, Clone)]
 pub struct ServerSpec {
     pub addr: String,
+    /// Host name for TLS (SNI / certificate check).
+    pub host: String,
+    pub tls: Option<crate::tls::TlsOpts>,
     pub nicks: Vec<String>,
     pub channels: Vec<String>,
     pub backoff_base: Duration,
@@ -193,7 +196,12 @@ async fn session(
     status: &watch::Sender<ServerStatus>,
     backoff: &mut Backoff,
 ) -> Result<()> {
-    let mut c = Client::connect(&spec.addr, &spec.nicks).await?;
+    let ep = Endpoint {
+        addr: spec.addr.clone(),
+        host: spec.host.clone(),
+        tls: spec.tls.clone(),
+    };
+    let mut c = Client::connect_to(&ep, &spec.nicks).await?;
     authenticate(&mut c, &server.id, &server.auth, accounts).await?;
     backoff.reset();
     while cmd_rx.try_recv().is_ok() {} // drop commands queued for the previous connection

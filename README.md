@@ -39,7 +39,11 @@ authentication: do not expose it to the network unprotected.
 - `download`: `offer_wait_ms` (default 30 min, for bot queues), `passive_ip` and `passive_ports`
   (for passive/reverse DCC: your public IPv4; forward the ports on your router).
 
-TLS to the IRC server is not implemented yet (`"tls": true` has no effect so far).
+TLS to the IRC server: set `"tls": true` (usually port 6697). Certificates are verified against the
+public CA list (webpki roots) and the host name. For a private network add `"tls_ca_file": "ca.pem"`
+(a PEM CA or server certificate; a self-signed *server* certificate must not carry `CA:TRUE`, e.g.
+`openssl req -x509 ... -addext basicConstraints=critical,CA:FALSE`). `"tls_verify": false` accepts any
+certificate and is meant for throw-away tests only.
 
 ## How it works
 

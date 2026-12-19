@@ -1,22 +1,85 @@
-//! Single IRC connection: registration, nick fallback, PING/PONG, channel join.
+//! Single IRC connection: (TLS) transport, registration, nick fallback, PING/PONG, channel join.
 
 use crate::irc::Message;
+use crate::tls::{TlsOpts, connector};
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
+/// Plain TCP or TLS, behind one type.
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+/// How long TCP connect + TLS handshake + IRC registration may take in total.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Where and how to connect.
+#[derive(Debug, Clone)]
+pub struct Endpoint {
+    /// `host:port`
+    pub addr: String,
+    /// Host name for TLS (SNI and certificate check).
+    pub host: String,
+    /// `None` = plain text.
+    pub tls: Option<TlsOpts>,
+}
+
 pub struct Client {
-    framed: Framed<TcpStream, LinesCodec>,
+    framed: Framed<Box<dyn Io>, LinesCodec>,
     pub nick: String,
 }
 
 impl Client {
-    /// Connect, register (trying `nicks` in order on 433) and wait for RPL_WELCOME (001).
+    /// Plain-text connect, register (trying `nicks` in order on 433), wait for RPL_WELCOME (001).
     pub async fn connect(addr: &str, nicks: &[String]) -> Result<Self> {
-        let stream = TcpStream::connect(addr)
+        let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h).to_string();
+        Self::connect_to(
+            &Endpoint {
+                addr: addr.to_string(),
+                host,
+                tls: None,
+            },
+            nicks,
+        )
+        .await
+    }
+
+    /// Connect (optionally over TLS), register and wait for RPL_WELCOME (001).
+    pub async fn connect_to(ep: &Endpoint, nicks: &[String]) -> Result<Self> {
+        tokio::time::timeout(CONNECT_TIMEOUT, Self::connect_inner(ep, nicks))
             .await
-            .with_context(|| format!("connect {addr}"))?;
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "no IRC welcome from {} within {} s",
+                    ep.addr,
+                    CONNECT_TIMEOUT.as_secs()
+                )
+            })?
+    }
+
+    async fn connect_inner(ep: &Endpoint, nicks: &[String]) -> Result<Self> {
+        let tcp = TcpStream::connect(&ep.addr)
+            .await
+            .with_context(|| format!("connect {}", ep.addr))?;
+        let stream: Box<dyn Io> = match &ep.tls {
+            None => Box::new(tcp),
+            Some(opts) => {
+                let name = rustls_name(&ep.host)?;
+                let tls = connector(opts)?
+                    .connect(name, tcp)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "TLS handshake with {} failed (self-signed certificate? set tls_ca_file, or tls_verify=false for a throw-away test)",
+                            ep.addr
+                        )
+                    })?;
+                Box::new(tls)
+            }
+        };
         let mut framed = Framed::new(stream, LinesCodec::new_with_max_length(8192));
         let mut idx = 0;
         let first = nicks.first().context("no nick configured")?;
@@ -82,7 +145,12 @@ impl Client {
     }
 }
 
-async fn pong(framed: &mut Framed<TcpStream, LinesCodec>, ping: &Message) -> Result<()> {
+fn rustls_name(host: &str) -> Result<tokio_rustls::rustls::pki_types::ServerName<'static>> {
+    tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| anyhow::anyhow!("invalid TLS server name '{host}': {e}"))
+}
+
+async fn pong(framed: &mut Framed<Box<dyn Io>, LinesCodec>, ping: &Message) -> Result<()> {
     let token = ping.params.first().map(String::as_str).unwrap_or("");
     framed
         .send(Message::new("PONG", &[token]).to_string())

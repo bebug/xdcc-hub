@@ -108,13 +108,24 @@ impl Default for SearchSettings {
     }
 }
 
+fn default_verify() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Server {
     pub id: String,
     pub host: String,
     pub port: u16,
+    /// Connect with TLS (usually port 6697).
     #[serde(default)]
     pub tls: bool,
+    /// Verify the server certificate (default true). `false` accepts ANY certificate.
+    #[serde(default = "default_verify")]
+    pub tls_verify: bool,
+    /// Extra trusted CA or server certificate (PEM file) for private networks.
+    #[serde(default)]
+    pub tls_ca_file: Option<String>,
     pub nick: String,
     #[serde(default)]
     pub alt_nicks: Vec<String>,
@@ -287,6 +298,11 @@ impl Server {
         nicks.extend(self.alt_nicks.iter().cloned());
         ServerSpec {
             addr: format!("{}:{}", self.host, self.port),
+            host: self.host.clone(),
+            tls: self.tls.then(|| crate::tls::TlsOpts {
+                verify: self.tls_verify,
+                ca_file: self.tls_ca_file.as_ref().map(std::path::PathBuf::from),
+            }),
             nicks,
             channels: self.channels.iter().map(|c| c.name.clone()).collect(),
             backoff_base: Duration::from_secs(1),
