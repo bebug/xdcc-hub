@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte';
-  import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, chipKey, chipCounts, filterSort } from '../lib/format.js';
+  import { fly } from 'svelte/transition';
+  import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, chipKey, chipCounts, filterSort, sample, etaSeconds, formatEta, formatBytes, statusClass } from '../lib/format.js';
 
   let searched = $state(false);
   let lastQuery = $state('');
@@ -40,6 +41,26 @@
     }
   }
 
+  let toasts = $state([]);
+  let speeds = $state({});
+  let samples = {};
+  let toastId = 0;
+  const seenDone = new Set();
+
+  function toast(text, kind = 'ok') {
+    const id = ++toastId;
+    toasts = [...toasts, { id, text, kind }];
+    setTimeout(() => (toasts = toasts.filter((t) => t.id !== id)), 4000);
+  }
+
+  function track(d) {
+    const s = sample(samples[d.id], d.received, Date.now());
+    samples[d.id] = s;
+    speeds = { ...speeds, [d.id]: d.status === 'running' ? s.speed : 0 };
+    if (d.status === 'done' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} fertig`); }
+    if (d.status === 'failed' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} fehlgeschlagen`, 'err'); }
+  }
+
   async function download(hit) {
     const r = await fetch('/api/downloads', {
       method: 'POST',
@@ -47,7 +68,10 @@
       body: JSON.stringify({ server: hit.server, bot: hit.bot, pack: hit.pack })
     });
     if (!r.ok) error = await r.text();
+    else toast('Download gestartet');
   }
+
+  const retry = (d) => download({ server: d.server, bot: d.bot, pack: d.pack });
 
   let qEl;
 
@@ -77,7 +101,7 @@
     const es = new EventSource('/api/events');
     es.addEventListener('download', (ev) => {
       const d = parseDownloadEvent(ev.data);
-      if (d) downloads = applyEvent(downloads, d);
+      if (d) { downloads = applyEvent(downloads, d); track(d); }
     });
     return () => es.close();
   });
@@ -147,14 +171,33 @@
   {#if Object.keys(downloads).length}
     <h2>Downloads</h2>
     {#each newestFirst(downloads) as d (d.id)}
-      <div class="dl" role="group" aria-label={`Download ${d.id}`}>
-        <span>#{d.id} {d.bot} pack {d.pack} — {d.status}</span>
-        <progress max="100" value={pct(d)} aria-label={`Fortschritt Download ${d.id}`}></progress> {pct(d)}%
-        {#if d.status === 'done'}<a href={`/api/downloads/${d.id}/file`} download>Datei {d.id} laden</a>{/if}
+      <div class="dl {statusClass(d.status)}" role="group" aria-label={`Download ${d.id}`}>
+        <div class="dl-head">
+          <span class="dl-title">#{d.id} {d.bot} pack {d.pack}</span>
+          <span class="status">{d.status}</span>
+        </div>
+        <progress max="100" value={pct(d)} aria-label={`Fortschritt Download ${d.id}`}></progress>
+        <div class="dl-meta">
+          <span>{pct(d)}%</span>
+          <span>{formatBytes(d.received)}{d.total > 0 ? ` / ${formatBytes(d.total)}` : ''}</span>
+          {#if d.status === 'running'}
+            <span>{formatBytes(speeds[d.id] ?? 0)}/s</span>
+            <span>ETA {formatEta(etaSeconds(d, speeds[d.id]))}</span>
+          {/if}
+          <span class="grow"></span>
+          {#if d.status === 'done'}<a href={`/api/downloads/${d.id}/file`} download>Datei {d.id} laden</a>{/if}
+          {#if d.status === 'failed'}
+            <button type="button" onclick={() => retry(d)} aria-label={`Wiederholen ${d.id}`} title="Wiederholen">↻</button>
+          {/if}
+        </div>
         {#if d.error}<span class="err">{d.error}</span>{/if}
       </div>
     {/each}
   {/if}
+
+  <div class="toasts" role="status" aria-live="polite">
+    {#each toasts as t (t.id)}<div class="toast {t.kind}" transition:fly={{ y: 16, duration: 150 }}>{t.text}</div>{/each}
+  </div>
 </main>
 
 <style>
@@ -175,8 +218,25 @@
   caption { text-align: left; font-weight: bold; color: var(--muted); padding-bottom: 0.4rem; }
   th, td { text-align: left; padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-weight: 600; }
-  .dl { margin: 0.4rem 0; padding: 0.5rem 0.75rem; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); }
+  .dl { margin: 0.5rem 0; padding: 0.6rem 0.9rem; background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: var(--radius); }
+  .dl.ok { border-left-color: var(--ok); }
+  .dl.err { border-left-color: var(--err); }
+  .dl.warn { border-left-color: var(--warn); }
+  .dl-head { display: flex; justify-content: space-between; gap: 1rem; }
+  .dl-title { font-weight: 600; }
+  .status { color: var(--muted); font-size: 0.85rem; }
+  .ok .status { color: var(--ok); }
+  .dl.err .status { color: var(--err); }
+  .warn .status { color: var(--warn); }
+  progress { width: 100%; height: 0.55rem; margin: 0.4rem 0; accent-color: var(--accent); }
+  .dl-meta { display: flex; gap: 1rem; align-items: center; font-size: 0.85rem; color: var(--muted); font-family: var(--mono); flex-wrap: wrap; }
+  .grow { flex: 1; }
+  h2 { font-size: 1rem; color: var(--muted); margin: 1.5rem 0 0.5rem; }
+  .toasts { position: fixed; right: 1rem; bottom: 1rem; display: grid; gap: 0.5rem; z-index: 20; }
+  .toast { background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--ok); border-radius: var(--radius); padding: 0.5rem 0.9rem; box-shadow: 0 4px 16px #0006; }
+  .toast.err { border-left-color: var(--err); }
   .err { color: var(--err); }
+  .dl.err, .toast.err { color: var(--text); }
   .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
   .chips { display: flex; gap: 0.5rem; flex-wrap: wrap; }
   .chip { border-radius: 999px; padding: 0.25rem 0.75rem; font-size: 0.9rem; }

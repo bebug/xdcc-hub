@@ -10,6 +10,8 @@ for (const scheme of ['dark', 'light']) {
     await page.getByRole('searchbox', { name: 'Suche' }).fill('big');
     await page.getByRole('button', { name: 'Suchen' }).click();
     await expect(page.getByRole('table', { name: 'Suchergebnisse' })).toBeVisible();
+    await page.getByRole('row', { name: /local\/#movies/ }).getByRole('button', { name: /^Download/ }).click();
+    await expect(page.getByRole('group', { name: /^Download \d+$/ }).first()).toContainText('done', { timeout: 20_000 });
     await page.screenshot({ path: `screens/step${step}-${scheme}.png`, fullPage: true });
   });
 }

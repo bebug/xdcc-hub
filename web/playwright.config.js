@@ -5,6 +5,7 @@ export default defineConfig({
   testDir: './e2e',
   testMatch: '**/*.e2e.js',
   timeout: 30_000,
+  workers: 1, // Testbed-Bots bedienen nur einen Transfer gleichzeitig
   use: { baseURL: 'http://127.0.0.1:8098' },
   webServer: {
     command: 'cargo run --release -- web/e2e/testbed.config.json 127.0.0.1:8098',
