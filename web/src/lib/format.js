@@ -226,3 +226,17 @@ export function pickSearch(store, currentId) {
 export function failureText(f) {
   return `${f.server}: ${f.error}`;
 }
+
+/** Lines of the IRC log that match the filter text (any part of the line, case-insensitive) and the
+ *  "channel talk" switch. Lines that are not channel talk always stay (they explain failed logins). */
+export function filterLog(lines, { text = '', chatter = true } = {}) {
+  const q = String(text).trim().toLowerCase();
+  return lines.filter((l) => (chatter || !l.chatter) && (!q || l.text.toLowerCase().includes(q)));
+}
+
+/** HH:MM:SS in local time for a unix millisecond timestamp. */
+export function logTime(ts) {
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}

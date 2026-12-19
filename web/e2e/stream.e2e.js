@@ -17,7 +17,7 @@ test('a movie starts playing while it is still downloading, and keeps playing to
   await expect(row.getByRole('button', { name: /^Stream / })).toBeVisible();
   await row.getByRole('button', { name: /^Stream / }).click();
 
-  const player = page.getByRole('dialog', { name: /Player: Stream\.Test\.Movie\.webm/ });
+  const player = page.getByRole('dialog', { name: /Player: Stream\.Test\.Movie.*\.webm/ });
   await expect(player).toBeVisible();
   const video = player.locator('video');
   await expect(video).toBeVisible({ timeout: 20_000 });
@@ -31,6 +31,7 @@ test('a movie starts playing while it is still downloading, and keeps playing to
   // the stream address for VLC/mpv is shown
   await expect(player.getByRole('textbox')).toHaveValue(/\/api\/downloads\/\d+\/stream\?client=/);
 
+  // (the saved name may be "Stream.Test.Movie (2).webm" when an earlier run left the file behind)
   // the download finishes while the video plays on
   await expect(dl).toContainText('done', { timeout: 30_000 });
   await expect(player.getByText(/^Downloaded/)).toBeVisible();

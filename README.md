@@ -55,6 +55,21 @@ Basic auth sends the password with every request in clear text: it keeps casual 
 home network, it does not protect against someone who can sniff the traffic (put TLS in front for that).
 Without `web_auth` and with a non-local `bind` the app logs a warning at start.
 
+### IRC log (finding out why a server refuses you)
+
+In the **Connections** list, **Log** next to a server (or a click on a channel name, which pre-fills the filter) opens
+the raw IRC traffic of that server: what the server sent (`«`), what the hub sent (`»`) and the hub's own remarks
+(connecting, TLS ok, registered as ..., disconnected: ..., reconnecting in N s). It follows live, can be filtered and
+copied, and keeps the last 500 *control* lines (registration, NickServ, notices, numerics, our commands) and the last
+500 *channel* lines (talk, joins, quits) per server, so a busy channel cannot push the login out. Passwords, NickServ
+`IDENTIFY`/`REGISTER` arguments, channel keys and `OPER`/`PASS`/`AUTHENTICATE` secrets are masked before storing.
+Without the UI: `RUST_LOG=xdcc_hub=debug ./xdcc-hub config.json` prints every line (`xdcc_hub::irc`), also masked.
+The log is kept in memory only (gone after a restart).
+
+A connection that fails during registration now says why in the error, quoting the server (`ERROR :Closing Link ...`,
+`465 banned`, `464 password`, or the last notice before it hung up), and nicks the server rejects as erroneous (432),
+unavailable (436/437) or in use (433) move on to the next nick in the list.
+
 ### Watching movies while they download
 
 Video results (`mp4`, `m4v`, `webm`, `mkv`, `mov`, `ogv`) have a **▶ Stream** button next to Download. It starts the

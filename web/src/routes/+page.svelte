@@ -3,6 +3,7 @@
   import { clientId, withClient } from '../lib/client.js';
   import { fly } from 'svelte/transition';
   import Player from '../lib/Player.svelte';
+  import ServerLog from '../lib/ServerLog.svelte';
   import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, isVideo, chipKey, chipCounts, filterSort, sample, etaSeconds, formatEta, formatBytes, statusClass, textFilter, parseSearchEvent, applySearchEvent, pickSearch, failureText, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel } from '../lib/format.js';
 
   let active = $state(new Set());
@@ -98,6 +99,7 @@
   }
 
   // movie player popup: the id of the download being watched
+  let logFor = $state(null); // { server, filter } while the IRC log is open
   let playing = $state(null);
   const playingDownload = $derived(playing != null ? downloads[playing] : null);
 
@@ -183,11 +185,12 @@
         <li class="srv">
           <span class="dot {serverLevel(s)}" aria-hidden="true"></span>
           <strong>{s.id}</strong>
+          <button type="button" class="logbtn" onclick={() => (logFor = { server: s.id, filter: '' })} aria-label={`IRC log of ${s.id}`} title="Show the last IRC messages (what the server sent, what we sent)">Log</button>
           <span class="state {serverLevel(s)}">{serverText(s)}</span>
           <ul class="chans">
             {#each s.channels as c (c.name)}
               <li class="ch" title={channelText(c)}>
-                <span class="dot {channelLevel(c)}" aria-hidden="true"></span>{c.name}<span class="sr">: {channelText(c)}</span>
+                <span class="dot {channelLevel(c)}" aria-hidden="true"></span><button type="button" class="chanbtn" onclick={() => (logFor = { server: s.id, filter: c.name })} aria-label={`Chat log of ${c.name} on ${s.id}`} title="Show the last messages in this channel">{c.name}</button><span class="sr">: {channelText(c)}</span>
                 {#if s.state === 'connected' && c.state === 'failed' && c.error}<span class="why">{c.error}</span>{/if}
               </li>
             {/each}
@@ -304,6 +307,10 @@
     {/each}
   {/if}
 
+  {#if logFor}
+    <ServerLog server={logFor.server} filter={logFor.filter} onclose={() => (logFor = null)} />
+  {/if}
+
   {#if playingDownload}
     <Player download={playingDownload} {cid} onclose={() => (playing = null)} />
   {/if}
@@ -337,6 +344,9 @@
   .filter input { min-width: 12rem; }
   tr.risky td { background: color-mix(in srgb, var(--err) 10%, transparent); }
   .play { white-space: nowrap; }
+  .logbtn { font-size: 0.75rem; padding: 0.1rem 0.5rem; margin-left: 0.25rem; }
+  .chanbtn { all: unset; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+  .chanbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .warn-badge { display: inline-block; font-size: 0.75rem; font-weight: 600; color: var(--err); border: 1px solid var(--err); border-radius: 6px; padding: 0 0.4rem; margin-left: 0.4rem; white-space: nowrap; }
   .scan-ok { color: var(--ok); font-size: 0.8rem; }
   .expired { color: var(--muted); font-size: 0.85rem; }

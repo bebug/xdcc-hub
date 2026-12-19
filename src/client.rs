@@ -1,9 +1,11 @@
 //! Single IRC connection: (TLS) transport, registration, nick fallback, PING/PONG, channel join.
 
 use crate::irc::Message;
+use crate::irclog::IrcLog;
 use crate::tls::{TlsOpts, connector};
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -30,6 +32,7 @@ pub struct Endpoint {
 pub struct Client {
     framed: Framed<Box<dyn Io>, IrcCodec>,
     pub nick: String,
+    log: Option<Arc<IrcLog>>,
 }
 
 impl Client {
@@ -49,18 +52,43 @@ impl Client {
 
     /// Connect (optionally over TLS), register and wait for RPL_WELCOME (001).
     pub async fn connect_to(ep: &Endpoint, nicks: &[String]) -> Result<Self> {
-        tokio::time::timeout(CONNECT_TIMEOUT, Self::connect_inner(ep, nicks))
+        Self::connect_logged(ep, nicks, None).await
+    }
+
+    /// Like [`Client::connect_to`]; every line in both directions goes to `log` (secrets masked).
+    pub async fn connect_logged(
+        ep: &Endpoint,
+        nicks: &[String],
+        log: Option<Arc<IrcLog>>,
+    ) -> Result<Self> {
+        let l2 = log.clone();
+        tokio::time::timeout(CONNECT_TIMEOUT, Self::connect_inner(ep, nicks, log))
             .await
             .map_err(|_| {
-                anyhow::anyhow!(
+                let e = format!(
                     "no IRC welcome from {} within {} s",
                     ep.addr,
                     CONNECT_TIMEOUT.as_secs()
-                )
+                );
+                if let Some(l) = &l2 {
+                    l.info(&e);
+                }
+                anyhow::anyhow!(e)
             })?
     }
 
-    async fn connect_inner(ep: &Endpoint, nicks: &[String]) -> Result<Self> {
+    async fn connect_inner(
+        ep: &Endpoint,
+        nicks: &[String],
+        log: Option<Arc<IrcLog>>,
+    ) -> Result<Self> {
+        if let Some(l) = &log {
+            l.info(&format!(
+                "connecting to {}{}",
+                ep.addr,
+                if ep.tls.is_some() { " (TLS)" } else { "" }
+            ));
+        }
         let tcp = TcpStream::connect(&ep.addr)
             .await
             .with_context(|| format!("connect {}", ep.addr))?;
@@ -77,23 +105,42 @@ impl Client {
                             ep.addr
                         )
                     })?;
+                if let Some(l) = &log {
+                    l.info("TLS handshake ok");
+                }
                 Box::new(tls)
             }
         };
         let mut framed = Framed::new(stream, IrcCodec::default());
         let mut idx = 0;
         let first = nicks.first().context("no nick configured")?;
-        framed
-            .send(Message::new("NICK", &[first]).to_string())
-            .await?;
-        framed
-            .send(Message::new("USER", &[first, "0", "*", first]).to_string())
-            .await?;
+        put(
+            &mut framed,
+            &log,
+            Message::new("NICK", &[first]).to_string(),
+        )
+        .await?;
+        put(
+            &mut framed,
+            &log,
+            Message::new("USER", &[first, "0", "*", first]).to_string(),
+        )
+        .await?;
+        // what the server said last that sounded like a complaint: it explains a dropped connection
+        let mut complaint: Option<String> = None;
         loop {
-            let line = framed.next().await.context("connection closed")??;
+            let Some(line) = framed.next().await else {
+                let why = complaint.map_or(String::new(), |c| format!(" (server said: {c})"));
+                bail!("connection closed before the welcome{why}");
+            };
+            let line = line?;
+            if let Some(l) = &log {
+                l.incoming(&line);
+            }
             let Some(msg) = Message::parse(&line) else {
                 continue;
             };
+            let text = msg.params.last().cloned().unwrap_or_default();
             match msg.command.as_str() {
                 "001" => {
                     let nick = msg
@@ -101,26 +148,37 @@ impl Client {
                         .first()
                         .cloned()
                         .unwrap_or_else(|| nicks[idx].clone());
-                    return Ok(Self { framed, nick });
+                    if let Some(l) = &log {
+                        l.info(&format!("registered as {nick}"));
+                    }
+                    return Ok(Self { framed, nick, log });
                 }
-                "433" => {
+                // nick in use / not allowed / unavailable: try the next one
+                "433" | "432" | "436" | "437" => {
                     idx += 1;
                     let Some(next) = nicks.get(idx) else {
-                        bail!("all nicks in use");
+                        bail!(
+                            "no nick was accepted (tried {}; last answer {}: {text})",
+                            nicks.join(", "),
+                            msg.command
+                        );
                     };
-                    framed
-                        .send(Message::new("NICK", &[next]).to_string())
-                        .await?;
+                    put(&mut framed, &log, Message::new("NICK", &[next]).to_string()).await?;
                 }
-                "PING" => pong(&mut framed, &msg).await?,
+                "464" => bail!("the server wants a password or the password is wrong: {text}"),
+                "465" | "466" => bail!("banned from this server: {text}"),
+                "ERROR" => bail!("the server closed the connection: {text}"),
+                "PING" => pong(&mut framed, &log, &msg).await?,
+                c if c == "NOTICE" || (c.len() == 3 && c.starts_with(['4', '5'])) => {
+                    complaint = Some(text);
+                }
                 _ => {}
             }
         }
     }
 
     pub async fn send(&mut self, msg: &Message) -> Result<()> {
-        self.framed.send(msg.to_string()).await?;
-        Ok(())
+        put(&mut self.framed, &self.log, msg.to_string()).await
     }
 
     pub async fn join(&mut self, channel: &str) -> Result<()> {
@@ -138,8 +196,7 @@ impl Client {
     /// Send a configured raw line (`perform`). Single line only; CR/LF/NUL are refused.
     pub async fn send_raw(&mut self, line: &str) -> Result<()> {
         anyhow::ensure!(!line.contains(['\r', '\n', '\0']), "invalid perform line");
-        self.framed.send(line.to_string()).await?;
-        Ok(())
+        put(&mut self.framed, &self.log, line.to_string()).await
     }
 
     /// Next message; answers PING transparently. `None` on EOF.
@@ -148,11 +205,15 @@ impl Client {
             let Some(line) = self.framed.next().await else {
                 return Ok(None);
             };
-            let Some(msg) = Message::parse(&line?) else {
+            let line = line?;
+            if let Some(l) = &self.log {
+                l.incoming(&line);
+            }
+            let Some(msg) = Message::parse(&line) else {
                 continue;
             };
             if msg.command == "PING" {
-                pong(&mut self.framed, &msg).await?;
+                pong(&mut self.framed, &self.log, &msg).await?;
                 continue;
             }
             return Ok(Some(msg));
@@ -165,11 +226,25 @@ fn rustls_name(host: &str) -> Result<tokio_rustls::rustls::pki_types::ServerName
         .map_err(|e| anyhow::anyhow!("invalid TLS server name '{host}': {e}"))
 }
 
-async fn pong(framed: &mut Framed<Box<dyn Io>, IrcCodec>, ping: &Message) -> Result<()> {
+async fn pong(
+    framed: &mut Framed<Box<dyn Io>, IrcCodec>,
+    log: &Option<Arc<IrcLog>>,
+    ping: &Message,
+) -> Result<()> {
     let token = ping.params.first().map(String::as_str).unwrap_or("");
-    framed
-        .send(Message::new("PONG", &[token]).to_string())
-        .await?;
+    put(framed, log, Message::new("PONG", &[token]).to_string()).await
+}
+
+/// Send one line and record it in the log.
+async fn put(
+    framed: &mut Framed<Box<dyn Io>, IrcCodec>,
+    log: &Option<Arc<IrcLog>>,
+    line: String,
+) -> Result<()> {
+    if let Some(l) = log {
+        l.outgoing(&line);
+    }
+    framed.send(line).await?;
     Ok(())
 }
 
@@ -414,5 +489,144 @@ mod tests_conn {
         // Drives the read loop so the PING gets answered.
         let _ = c.next_message().await;
         assert!(srv.await.unwrap());
+    }
+
+    /// Fake server that answers the registration with `script` (sent after the USER line), then
+    /// optionally hangs up.
+    async fn fake(script: &'static str, hang_up: bool) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            while let Some(line) = r.next_line().await.unwrap() {
+                if line.starts_with("USER") {
+                    w.write_all(script.as_bytes()).await.unwrap();
+                    if hang_up {
+                        return;
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    fn ep(addr: &str) -> Endpoint {
+        Endpoint {
+            addr: addr.to_string(),
+            host: "127.0.0.1".into(),
+            tls: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_log_records_registration_in_both_directions() {
+        let addr = fake(
+            ":s NOTICE * :*** Looking up your hostname\r\n:s 001 me :Welcome\r\n",
+            false,
+        )
+        .await;
+        let log = IrcLog::new("t");
+        let mut c = Client::connect_logged(&ep(&addr), &["me".into()], Some(log.clone()))
+            .await
+            .unwrap();
+        c.send_raw("PRIVMSG NickServ :IDENTIFY topsecret")
+            .await
+            .unwrap();
+        let text: Vec<String> = log
+            .since(0)
+            .iter()
+            .map(|l| format!("{:?} {}", l.dir, l.text))
+            .collect();
+        let all = text.join("\n");
+        for want in [
+            "Info connecting to 127.0.0.1:",
+            "Out NICK me",
+            "Out USER me 0 * me",
+            "In :s NOTICE * :*** Looking up your hostname",
+            "In :s 001 me :Welcome",
+            "Info registered as me",
+            "Out PRIVMSG NickServ :IDENTIFY ***",
+        ] {
+            assert!(all.contains(want), "missing {want:?} in\n{all}");
+        }
+        assert!(
+            !all.contains("topsecret"),
+            "password leaked into the log:\n{all}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refusals_during_registration_are_reported_with_the_servers_words() {
+        let cases: [(&str, bool, &str); 5] = [
+            (
+                ":s ERROR :Closing Link: (Throttled: Reconnecting too fast)\r\n",
+                false,
+                "Throttled: Reconnecting too fast",
+            ),
+            (
+                ":s 465 * :You are banned from this server\r\n",
+                false,
+                "banned from this server: You are banned",
+            ),
+            (
+                ":s 464 * :Password mismatch\r\n",
+                false,
+                "Password mismatch",
+            ),
+            (
+                ":s NOTICE * :*** Your host is blocked (DNSBL)\r\n",
+                true,
+                "server said: *** Your host is blocked (DNSBL)",
+            ),
+            (
+                ":s 432 * me :Erroneous Nickname\r\n",
+                false,
+                "no nick was accepted (tried me; last answer 432: Erroneous Nickname)",
+            ),
+        ];
+        for (script, hang, want) in cases {
+            let addr = fake(script, hang).await;
+            let log = IrcLog::new("t");
+            let e =
+                match Client::connect_logged(&ep(&addr), &["me".into()], Some(log.clone())).await {
+                    Ok(_) => panic!("registration must fail for {script}"),
+                    Err(e) => format!("{e:#}"),
+                };
+            assert!(e.contains(want), "{script:?} -> {e}");
+            assert!(
+                log.since(0).iter().any(|l| l
+                    .text
+                    .contains(want.split(": ").last().unwrap().trim_end_matches(')'))),
+                "the server's line is in the log"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn erroneous_or_unavailable_nick_moves_on_to_the_next_one() {
+        for code in ["432", "436", "437", "433"] {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap().to_string();
+            tokio::spawn(async move {
+                let (s, _) = l.accept().await.unwrap();
+                let (r, mut w) = s.into_split();
+                let mut r = BufReader::new(r).lines();
+                while let Some(line) = r.next_line().await.unwrap() {
+                    if line == "NICK a" {
+                        w.write_all(format!(":s {code} * a :no\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                    } else if line == "NICK b" {
+                        w.write_all(b":s 001 b :welcome\r\n").await.unwrap();
+                    }
+                }
+            });
+            let c = Client::connect(&addr, &["a".into(), "b".into()])
+                .await
+                .unwrap();
+            assert_eq!(c.nick, "b", "{code}");
+        }
     }
 }

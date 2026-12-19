@@ -10,6 +10,7 @@ mod config;
 mod dcc;
 mod files;
 mod irc;
+mod irclog;
 mod livesearch;
 mod mdns;
 mod risk;

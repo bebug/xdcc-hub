@@ -29,7 +29,7 @@ describe('store', () => {
   });
 });
 
-import { isVideo, parseSize, fileExt, typeIcon, chipCounts, filterSort } from './format.js';
+import { filterLog, logTime, isVideo, parseSize, fileExt, typeIcon, chipCounts, filterSort } from './format.js';
 
 describe('result helpers', () => {
   const hits = [
@@ -209,5 +209,23 @@ describe('isVideo', () => {
   it('knows the streamable containers', () => {
     for (const n of ['a.mp4', 'Film.2020.1080p.MKV', 'x.webm', 'a b.m4v', 'a.mov', 'a.ogv']) expect(isVideo(n), n).toBe(true);
     for (const n of ['a.exe', 'a.mkv.exe', 'song.mp3', 'a.avi', 'a.wmv', 'mkv', '', null, undefined]) expect(isVideo(n), String(n)).toBe(false);
+  });
+});
+
+describe('IRC log helpers', () => {
+  const L = [
+    { seq: 1, ts: 0, dir: 'out', text: 'NICK me', chatter: false },
+    { seq: 2, ts: 0, dir: 'in', text: ':NickServ!s@x NOTICE me :Nick xdcchub isn\'t registered.', chatter: false },
+    { seq: 3, ts: 0, dir: 'in', text: ':a!b@c PRIVMSG #movies :hello', chatter: true },
+  ];
+  it('filters by text, case-insensitive, and hides channel talk on request', () => {
+    expect(filterLog(L, {}).map((l) => l.seq)).toEqual([1, 2, 3]);
+    expect(filterLog(L, { text: 'NICKSERV' }).map((l) => l.seq)).toEqual([2]);
+    expect(filterLog(L, { text: '  #movies ' }).map((l) => l.seq)).toEqual([3]);
+    expect(filterLog(L, { chatter: false }).map((l) => l.seq)).toEqual([1, 2]);
+    expect(filterLog(L, { text: 'zzz' })).toEqual([]);
+  });
+  it('formats the time as HH:MM:SS', () => {
+    expect(logTime(new Date(2026, 11, 19, 7, 5, 9).getTime())).toBe('07:05:09');
   });
 });

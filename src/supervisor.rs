@@ -45,6 +45,7 @@ pub struct ServerHandle {
     cmd_tx: mpsc::Sender<Message>,
     events: broadcast::Sender<Message>,
     status: watch::Receiver<ServerStatus>,
+    log: Arc<crate::irclog::IrcLog>,
     search_lock: Arc<tokio::sync::Mutex<()>>,
     /// When the last search command went out (for `search.min_gap_ms`).
     last_search: Arc<Mutex<Option<std::time::Instant>>>,
@@ -67,6 +68,11 @@ impl ServerHandle {
                 .await;
         }
         self._guard.0.abort();
+    }
+
+    /// The raw IRC traffic of this server (last lines, secrets masked).
+    pub fn log(&self) -> &Arc<crate::irclog::IrcLog> {
+        &self.log
     }
 
     pub fn status(&self) -> ServerStatus {
@@ -165,12 +171,21 @@ pub fn spawn(server: Server, accounts: Arc<Mutex<AccountStore>>) -> ServerHandle
         server.channels.iter().map(|c| c.name.clone()),
     ));
     let id = server.id.clone();
-    let task = tokio::spawn(run(server, accounts, cmd_rx, events.clone(), status_tx));
+    let log = crate::irclog::IrcLog::new(&server.id);
+    let task = tokio::spawn(run(
+        server,
+        accounts,
+        cmd_rx,
+        events.clone(),
+        status_tx,
+        Arc::clone(&log),
+    ));
     ServerHandle {
         id,
         cmd_tx,
         events,
         status: status_rx,
+        log,
         search_lock: Arc::default(),
         last_search: Arc::default(),
         bot_locks: Arc::default(),
@@ -223,13 +238,23 @@ async fn run(
     mut cmd_rx: mpsc::Receiver<Message>,
     events: broadcast::Sender<Message>,
     status: watch::Sender<ServerStatus>,
+    log: Arc<crate::irclog::IrcLog>,
 ) {
     let spec = server.to_spec();
     let mut backoff = Backoff::new(spec.backoff_base, spec.backoff_max);
     loop {
         status.send_modify(|s| s.begin_connect());
         let started = std::time::Instant::now();
-        let r = session(&server, &spec, &accounts, &mut cmd_rx, &events, &status).await;
+        let r = session(
+            &server,
+            &spec,
+            &accounts,
+            &mut cmd_rx,
+            &events,
+            &status,
+            &log,
+        )
+        .await;
         // only a connection that stayed up resets the backoff: a server that drops us right after
         // login (and a client that reconnects every second) would be flood-throttled
         if started.elapsed() >= STABLE_AFTER {
@@ -240,8 +265,13 @@ async fn run(
             Err(e) => format!("{e:#}"),
         };
         tracing::warn!(server = %server.id, "disconnected: {why}");
-        status.send_modify(|s| s.set_disconnected(why));
-        tokio::time::sleep(backoff.next_delay()).await;
+        status.send_modify(|s| s.set_disconnected(why.clone()));
+        let delay = backoff.next_delay();
+        log.info(&format!(
+            "disconnected: {why}; reconnecting in {} s",
+            delay.as_secs()
+        ));
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -252,13 +282,14 @@ async fn session(
     cmd_rx: &mut mpsc::Receiver<Message>,
     events: &broadcast::Sender<Message>,
     status: &watch::Sender<ServerStatus>,
+    log: &Arc<crate::irclog::IrcLog>,
 ) -> Result<()> {
     let ep = Endpoint {
         addr: spec.addr.clone(),
         host: spec.host.clone(),
         tls: spec.tls.clone(),
     };
-    let mut c = Client::connect_to(&ep, &spec.nicks).await?;
+    let mut c = Client::connect_logged(&ep, &spec.nicks, Some(Arc::clone(log))).await?;
     authenticate(&mut c, &server.id, &server.auth, accounts).await?;
     while cmd_rx.try_recv().is_ok() {} // drop commands queued for the previous connection
     let me = c.nick.clone();

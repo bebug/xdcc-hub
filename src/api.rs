@@ -660,12 +660,39 @@ pub fn router(state: AppState) -> Router {
         .route("/api/downloads/{id}/stream", get(download_stream))
         .route("/api/downloads/{id}/cancel", post(cancel_download))
         .route("/api/status", get(list_status))
+        .route("/api/servers/{id}/log", get(server_log))
         .route("/api/events", get(events))
         .with_state(state)
 }
 
 async fn list_status(State(st): State<AppState>) -> Json<Vec<ServerStatus>> {
     Json(st.hub.statuses())
+}
+
+#[derive(Deserialize)]
+struct LogParams {
+    after: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct LogReply {
+    /// Lines kept per kind (control / channel chatter).
+    capacity: usize,
+    lines: Vec<crate::irclog::LogLine>,
+}
+
+/// The last IRC lines of one server (both directions, passwords masked). `?after=<seq>` returns
+/// only newer lines, so the UI can follow along cheaply.
+async fn server_log(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Query(p): Query<LogParams>,
+) -> Result<Json<LogReply>, StatusCode> {
+    let h = st.hub.get(&id).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(LogReply {
+        capacity: crate::irclog::CAP,
+        lines: h.log().since(p.after.unwrap_or(0)),
+    }))
 }
 
 async fn health() -> &'static str {
@@ -1583,6 +1610,46 @@ mod tests {
         let (s, body) = get_req(router(st), "/api/downloads/1/stream").await;
         assert_eq!(s, StatusCode::CONFLICT);
         assert!(body.contains("virus scan"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn server_log_endpoint_returns_lines_incrementally() {
+        // a server nobody listens on: the log shows the connect attempt and the failure
+        let mut cfg = empty_state().cfg.as_ref().clone();
+        cfg.servers = vec![crate::supervisor::tests::server_json(1, "n", &["#a"])];
+        let st = AppState::new(cfg);
+        let (s, _) = get_req(router(st.clone()), "/api/servers/nope/log").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let mut v = serde_json::Value::Null;
+        for _ in 0..50 {
+            let (s, body) = get_req(router(st.clone()), "/api/servers/t/log").await;
+            assert_eq!(s, StatusCode::OK);
+            v = serde_json::from_str(&body).unwrap();
+            if v["lines"].as_array().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(v["capacity"], 500);
+        let lines = v["lines"].as_array().unwrap();
+        assert!(
+            lines[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("connecting to 127.0.0.1:1"),
+            "{v}"
+        );
+        assert_eq!(lines[0]["dir"], "info");
+        let last = lines.last().unwrap()["seq"].as_u64().unwrap();
+        let (_, body) = get_req(router(st), &format!("/api/servers/t/log?after={last}")).await;
+        let v2: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v2["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|l| l["seq"].as_u64().unwrap() > last)
+        );
     }
 
     #[tokio::test]
