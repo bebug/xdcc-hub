@@ -104,6 +104,7 @@ pub async fn search_server_stream(
     let joined: Vec<&Channel> = server
         .channels
         .iter()
+        .filter(|ch| !ch.join_only)
         .filter(|ch| {
             status
                 .channels

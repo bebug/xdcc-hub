@@ -189,21 +189,39 @@ pub struct Channel {
     /// Channel password (mode +k): sent as `JOIN #chan <key>`.
     #[serde(default)]
     pub key: Option<String>,
+    /// Only join, never search here (e.g. a channel you must stay in while downloading).
+    #[serde(default)]
+    pub join_only: bool,
+    #[serde(default)]
     pub search: Search,
+    /// Regex for one result line with the named groups `pack`, `size` and `name`; optional group
+    /// `bot` = the nick to send `xdcc send #pack` to (use it when the search bot lists packs of
+    /// OTHER bots; without it the nick that sent the line is used). Not needed for `join_only`.
+    #[serde(default)]
     pub result_pattern: String,
 }
 
 /// The search trigger most XDCC channels understand.
 pub const DEFAULT_SEARCH_COMMAND: &str = "!s {query}";
 
+impl Default for Search {
+    fn default() -> Self {
+        Self {
+            command: default_search_command(),
+            reply: "channel".into(),
+            match_query: false,
+        }
+    }
+}
+
 fn default_search_command() -> String {
     DEFAULT_SEARCH_COMMAND.into()
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct Search {
     /// Message sent to the channel; `{query}` is replaced. Default: `!s {query}`.
-    #[serde(default = "default_search_command")]
     pub command: String,
     /// Where the bot answers: `channel` (message in the channel), `notice` (NOTICE to our nick)
     /// or `private` (PRIVMSG or NOTICE to our nick).
@@ -299,6 +317,9 @@ impl Config {
                 if !(ch.name.starts_with('#') || ch.name.starts_with('&')) {
                     return bad(format!("server '{}': bad channel '{}'", s.id, ch.name));
                 }
+                if ch.join_only {
+                    continue;
+                }
                 if !ch.search.command.contains("{query}") {
                     return bad(format!(
                         "{}/{}: search.command needs {{query}}",
@@ -320,7 +341,7 @@ impl Config {
                 let re = Regex::new(&ch.result_pattern).map_err(|e| {
                     ConfigError::Invalid(format!("{}/{}: regex: {e}", s.id, ch.name))
                 })?;
-                for g in ["pack", "name"] {
+                for g in ["pack", "size", "name"] {
                     if !re.capture_names().flatten().any(|n| n == g) {
                         return bad(format!("{}/{}: regex lacks group '{g}'", s.id, ch.name));
                     }
@@ -474,5 +495,22 @@ mod tests {
         let c = Config::parse(&mk("", "")).unwrap();
         assert_eq!(c.servers[0].join_retry_secs, 60);
         assert_eq!(c.servers[0].join_delay_ms, 0);
+    }
+
+    #[test]
+    fn join_only_channels_need_no_search_settings() {
+        let json = r##"{"download_dir":"d","servers":[{"id":"a","host":"h","port":1,"nick":"n","channels":[
+            {"name":"#xdcc","join_only":true},
+            {"name":"#chat","search":{"reply":"notice"},"result_pattern":"(?P<pack>\\d+) (?P<size>\\S+) (?P<name>.+)"}]}]}"##;
+        let c = Config::parse(json).unwrap();
+        assert!(c.servers[0].channels[0].join_only);
+        // a searchable channel still needs a valid pattern, incl. the size group
+        let bad = json.replace("(?P<size>\\\\S+) ", "");
+        assert!(Config::parse(&bad).is_err());
+        let bad = json.replace(
+            "\"result_pattern\":\"(?P<pack>\\\\d+) (?P<size>\\\\S+) (?P<name>.+)\"",
+            "\"x\":1",
+        );
+        assert!(Config::parse(&bad).is_err());
     }
 }

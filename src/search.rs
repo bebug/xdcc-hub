@@ -40,7 +40,13 @@ impl ResultParser {
         Some(SearchResult {
             server: server.into(),
             channel: channel.into(),
-            bot: bot.into(),
+            // a `bot` group in the pattern names the bot that actually serves the pack
+            bot: c
+                .name("bot")
+                .map(|m| m.as_str().trim())
+                .filter(|b| !b.is_empty())
+                .unwrap_or(bot)
+                .into(),
             pack: c.name("pack")?.as_str().parse().ok()?,
             size: c.name("size")?.as_str().trim().into(),
             name: c.name("name")?.as_str().trim().into(),
@@ -124,6 +130,7 @@ mod tests {
     fn chan() -> Channel {
         Channel {
             key: None,
+            join_only: false,
             name: "#movies".into(),
             search: Search {
                 command: "!s {query}".into(),
@@ -169,5 +176,154 @@ mod tests {
         let a = p.parse("s", "#c", "B", l).unwrap();
         let v = dedupe(vec![a.clone(), a]);
         assert_eq!(v.len(), 1);
+    }
+
+    /// The patterns of the personal `config.json` (git-ignored; test is skipped if it is absent)
+    /// against sample lines copied from real search answers. No network involved.
+    #[test]
+    fn personal_config_patterns_parse_real_sample_lines() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/config.json");
+        let Ok(cfg) = crate::config::Config::load(std::path::Path::new(path)) else {
+            eprintln!("no config.json: skipped");
+            return;
+        };
+        let parse = |server: &str, chan: &str, sender: &str, line: &str| {
+            let s = cfg.servers.iter().find(|s| s.id == server)?;
+            let c = s.channels.iter().find(|c| c.name == chan)?;
+            ResultParser::new(c)
+                .unwrap()
+                .parse(server, chan, sender, line)
+        };
+        let hit = |r: Option<SearchResult>| r.map(|r| (r.bot, r.pack, r.size, r.name));
+        let t = |a: &str, b: u32, c: &str, d: &str| {
+            Some((a.to_string(), b, c.to_string(), d.to_string()))
+        };
+
+        // rizon: the pack lives on the bot named in the command, not on the answering "[EWG]-L0VE"
+        let r = |l| hit(parse("rizon", "#elite-chat", "[EWG]-L0VE", l));
+        assert_eq!(
+            r(
+                "  VA-Test_ADOS-2_Vol._3-(EA004D)-WEB-2025-TR  (Command:  /msg [EWG]MArchive XDCC SEND #55682  ) Gets: 1 Size: 97.9M"
+            ),
+            t(
+                "[EWG]MArchive",
+                55682,
+                "97.9M",
+                "VA-Test_ADOS-2_Vol._3-(EA004D)-WEB-2025-TR"
+            )
+        );
+        assert_eq!(
+            r(
+                "   [ irc.coreirc.net ] blabla Test S05E07 1080p WEB h264-EDITH  (Command:  /msg windoxDCC XDCC SEND #302627  ) Gets: 0 Size: 2.1G "
+            ),
+            None,
+            "packs of a bot on another network cannot be requested here"
+        );
+        assert_eq!(r("  ELiTEWAREZ Search for test "), None);
+        assert_eq!(
+            r("[Grp] Some.Show.S01E01.mkv  (Command: /msg Bot1 XDCC SEND #7 ) Gets: 3 Size: 1.2G"),
+            t("Bot1", 7, "1.2G", "[Grp] Some.Show.S01E01.mkv"),
+            "a name may start with [Group]"
+        );
+
+        // abandoned: bot name in "-( Command: /MSG bot XDCC SEND #n )"
+        let z = |l| hit(parse("abandoned", "#zw-chat", "[o_0]", l));
+        assert_eq!(
+            z(
+                "        4x [296M] blabla.(2026).FLAC.88.tar -( Command: /MSG Zombie-AI XDCC SEND #640 )"
+            ),
+            t("Zombie-AI", 640, "296M", "blabla.(2026).FLAC.88.tar")
+        );
+        assert_eq!(
+            z(
+                "3x [1.5G] blabla.2015.1080p.BluRay.HEVC.x265.5.1-BONE.tar -( Command: /MSG Zombie-Grimes XDCC SEND #482 )"
+            ),
+            t(
+                "Zombie-Grimes",
+                482,
+                "1.5G",
+                "blabla.2015.1080p.BluRay.HEVC.x265.5.1-BONE.tar"
+            )
+        );
+        assert_eq!(
+            z(" 1).                            (Zombie-AI - Used: 0/10 Speed: 0B/s)"),
+            None
+        );
+        assert_eq!(z(" ________________________________________________"), None);
+
+        // abjects: databeast and BotReign (bot names with | and no #)
+        let b = |l| hit(parse("abjects", "#beast-chat", "databeast", l));
+        assert_eq!(
+            b(
+                "(2.2G) blabla.2017.German.AC3.DL.1080p.BluRay.x265-FuN.mkv (33x) /msg BEAST-X-ABYSS xdcc send #522"
+            ),
+            t(
+                "BEAST-X-ABYSS",
+                522,
+                "2.2G",
+                "blabla.2017.German.AC3.DL.1080p.BluRay.x265-FuN.mkv"
+            )
+        );
+        assert_eq!(b("SEARCH RESULTS LIMITED TO 100 PACKS"), None);
+        let m = |l| hit(parse("abjects", "#mg-chat", "BotReign", l));
+        assert_eq!(
+            m(
+                "001)   0x | 2.2G | afo-thegreatest-0101-720-web.mkv | /msg [MG]-X265|US|S|What XDCC SEND 62 | Used: 17.16% 3/10 avg: 4.35MiB/s (1m37s ago) "
+            ),
+            t(
+                "[MG]-X265|US|S|What",
+                62,
+                "2.2G",
+                "afo-thegreatest-0101-720-web.mkv"
+            )
+        );
+        assert_eq!(
+            m(
+                "003)   0x | 1.4G | afo-thegreatest-0103-720-web.mkv | /msg [MG]-X265|EU|S|GranddadPurple XDCC SEND 156 | Used: 48.38% 2/10 avg: 22.69MiB/s (1m46s ago)"
+            ),
+            t(
+                "[MG]-X265|EU|S|GranddadPurple",
+                156,
+                "1.4G",
+                "afo-thegreatest-0103-720-web.mkv"
+            )
+        );
+        // the two abjects patterns do not match each other's lines (private replies are attributed by pattern)
+        assert_eq!(
+            hit(parse(
+                "abjects",
+                "#beast-chat",
+                "x",
+                "001)   0x | 2.2G | a.mkv | /msg B XDCC SEND 1 | Used: 1%"
+            )),
+            None
+        );
+        assert_eq!(
+            hit(parse(
+                "abjects",
+                "#mg-chat",
+                "x",
+                "(2.2G) a.mkv (3x) /msg B xdcc send #1"
+            )),
+            None
+        );
+    }
+
+    /// `bot` group in the pattern overrides the nick that sent the line; without it the sender is used.
+    #[test]
+    fn bot_group_overrides_the_sender() {
+        let mut c = chan();
+        c.result_pattern = r"(?P<pack>\d+) (?P<size>\S+) (?P<name>\S+) via (?P<bot>\S+)".into();
+        let p = ResultParser::new(&c).unwrap();
+        let r = p
+            .parse("s", "#movies", "SearchBot", "5 1M f.mkv via RealBot")
+            .unwrap();
+        assert_eq!(r.bot, "RealBot");
+        c.result_pattern = r"(?P<pack>\d+) (?P<size>\S+) (?P<name>\S+)".into();
+        let r = ResultParser::new(&c)
+            .unwrap()
+            .parse("s", "#movies", "SearchBot", "5 1M f.mkv")
+            .unwrap();
+        assert_eq!(r.bot, "SearchBot");
     }
 }

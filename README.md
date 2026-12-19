@@ -31,7 +31,10 @@ authentication: do not expose it to the network unprotected.
 - `servers[]`: host, port, nick, `auth` (NickServ with `auto_register` creates a throw-away account
   when needed; the credentials end up in `accounts.json`, chmod 600, never in the repo) and
   `channels[]` with `search.command` (optional, default `!s {query}`; `{query}` is replaced), `search.reply`
-  (`channel` | `notice` | `private`) and `result_pattern` (a regex with the groups `pack`, `size`, `name`).
+  (`channel` | `notice` | `private`) and `result_pattern` (a regex with the groups `pack`, `size`, `name` and optionally `bot`: the nick to request the pack from, for
+  channels where a search bot lists the packs of other bots; otherwise the nick that sent the line is used).
+  `join_only: true` channels are only joined (some networks require staying in the XDCC channel while
+  you search in its chat channel).
   Optional per channel: `search.match_query` (keep only results containing all query words; off by default).
 - Joining: `channels[].key` (channel password, `JOIN #chan key`), `perform` (raw IRC lines sent after
   login and before joining, e.g. `"MODE mynick +x"` or `"PRIVMSG HostServ :ON"`; not logged),
