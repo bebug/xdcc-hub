@@ -94,6 +94,8 @@ pub enum AuthState {
 pub enum Reply {
     Ok,
     Err(String),
+    /// "You must have been using this nick for at least 30 seconds": try again after N seconds.
+    Wait(u64),
 }
 
 /// Interpret a server message as the outcome of REGISTER/IDENTIFY, if it is one.
@@ -132,6 +134,13 @@ pub fn classify(m: &Message) -> Option<Reply> {
         "password accepted",
         "successfully identified",
     ];
+    if text.contains("at least") && text.contains("second") {
+        let n = text
+            .split(|c: char| !c.is_ascii_digit())
+            .find_map(|d| d.parse::<u64>().ok())
+            .unwrap_or(30);
+        return Some(Reply::Wait(n.min(600)));
+    }
     if ERR.iter().any(|w| text.contains(w)) {
         return Some(Reply::Err(m.params.last()?.clone()));
     }
@@ -140,6 +149,19 @@ pub fn classify(m: &Message) -> Option<Reply> {
         && !text.contains("is registered")
         && !text.contains("protected");
     (just_registered || OK.iter().any(|w| text.contains(w))).then_some(Reply::Ok)
+}
+
+/// Sit out `d` while still answering the server's PINGs (and logging what NickServ says).
+async fn keep_alive(c: &mut Client, d: Duration) -> Result<()> {
+    let until = tokio::time::Instant::now() + d;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(until) => return Ok(()),
+            m = c.next_message() => {
+                m?.context("connection closed while waiting to register")?;
+            }
+        }
+    }
 }
 
 /// Wait for NickServ's verdict. Every NickServ message is logged (with the password blanked out),
@@ -202,21 +224,37 @@ pub async fn authenticate(
     if !registered && auth.auto_register {
         let reg =
             register_message(auth, &account, &password)?.context("register_command missing")?;
-        c.send(&reg).await?;
-        match wait_reply(c, wait, &password).await? {
-            Reply::Ok => {
-                store.lock().unwrap().mark_registered(server_id)?;
-                return Ok(AuthState::Registered);
+        let mut waited = 0;
+        loop {
+            c.send(&reg).await?;
+            match wait_reply(c, wait, &password).await? {
+                Reply::Ok => {
+                    store.lock().unwrap().mark_registered(server_id)?;
+                    return Ok(AuthState::Registered);
+                }
+                // some networks only register nicks that have been in use for a while
+                Reply::Wait(secs) if waited < 2 => {
+                    waited += 1;
+                    tracing::info!(
+                        "NickServ wants the nick to age: registering again in {} s",
+                        secs + 1
+                    );
+                    keep_alive(c, Duration::from_secs(secs + 1)).await?;
+                }
+                Reply::Wait(_) => bail!(
+                    "server '{server_id}': REGISTER still refused after waiting (nick too new)"
+                ),
+                // an earlier run registered the nick but did not see the answer: our saved password
+                // is the right one, so just log in
+                Reply::Err(e) if e.to_lowercase().contains("already") => {
+                    tracing::info!(
+                        "nick already registered (earlier run), identifying with the saved password"
+                    );
+                    store.lock().unwrap().mark_registered(server_id)?;
+                    break;
+                }
+                Reply::Err(e) => bail!("server '{server_id}': REGISTER failed: {e}"),
             }
-            // an earlier run registered the nick but did not see the answer: our saved password
-            // is the right one, so just log in
-            Reply::Err(e) if e.to_lowercase().contains("already") => {
-                tracing::info!(
-                    "nick already registered (earlier run), identifying with the saved password"
-                );
-                store.lock().unwrap().mark_registered(server_id)?;
-            }
-            Reply::Err(e) => bail!("server '{server_id}': REGISTER failed: {e}"),
         }
     }
 
@@ -225,6 +263,7 @@ pub async fn authenticate(
     match wait_reply(c, wait, &password).await? {
         Reply::Ok => Ok(AuthState::Identified),
         Reply::Err(e) => bail!("server '{server_id}': IDENTIFY failed: {e}"),
+        Reply::Wait(_) => bail!("server '{server_id}': IDENTIFY refused: nick too new"),
     }
 }
 
@@ -513,6 +552,67 @@ mod tests {
         let p = std::env::temp_dir().join(format!("xh-auth-{tag}-{}.json", std::process::id()));
         std::fs::remove_file(&p).ok();
         Mutex::new(AccountStore::open(&p).unwrap())
+    }
+
+    #[tokio::test]
+    async fn nickserv_age_requirement_is_waited_out_then_registration_succeeds() {
+        // first REGISTER: "must have been using this nick for at least 1 second", second one works
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let mut tries = 0;
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.starts_with("USER ") {
+                    w.write_all(b":srv 001 hubnick :welcome\r\n").await.unwrap();
+                } else if line.contains("REGISTER") {
+                    tries += 1;
+                    let a = if tries == 1 {
+                        "You must have been using this Nick for at least 1 seconds to register."
+                    } else {
+                        "Nickname hubnick registered."
+                    };
+                    w.write_all(
+                        format!(":NickServ!NickServ@services NOTICE hubnick :{a}\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+        let store = temp_store("age");
+        let mut c = Client::connect(&addr, &["hubnick".to_string()])
+            .await
+            .unwrap();
+        let t = std::time::Instant::now();
+        let r = authenticate(&mut c, "net", &register_auth(), &store)
+            .await
+            .unwrap();
+        assert_eq!(r, AuthState::Registered);
+        assert!(
+            t.elapsed() >= Duration::from_secs(2),
+            "waited N+1 seconds: {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn age_requirement_is_parsed() {
+        let n =
+            |t: &str| classify(&Message::parse(&format!(":NickServ!s@h NOTICE me :{t}")).unwrap());
+        assert_eq!(
+            n("You must have been using this Nick for at least 30 seconds to register."),
+            Some(Reply::Wait(30))
+        );
+        assert_eq!(n("You must wait at least 5 seconds"), Some(Reply::Wait(5)));
+        assert_eq!(
+            n("at least some seconds"),
+            Some(Reply::Wait(30)),
+            "no number: assume 30"
+        );
     }
 
     #[tokio::test]
