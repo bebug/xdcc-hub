@@ -134,6 +134,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/search", get(search))
         .route("/api/downloads", get(list_downloads).post(create_download))
         .route("/api/downloads/{id}", get(get_download))
+        .route("/api/downloads/{id}/file", get(download_file))
         .route("/api/events", get(events))
         .with_state(state)
 }
@@ -229,12 +230,81 @@ async fn get_download(
         .ok_or(StatusCode::NOT_FOUND)
 }
 
+async fn download_file(
+    State(st): State<AppState>,
+    Path(id): Path<u64>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let file = {
+        let map = st.downloads.lock().unwrap();
+        match map.get(&id) {
+            None => return StatusCode::NOT_FOUND.into_response(),
+            Some(d) if d.status != Status::Done => {
+                return (StatusCode::CONFLICT, "download not finished").into_response();
+            }
+            Some(d) => d.file.clone(),
+        }
+    };
+    let Some(file) = file else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let range = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok());
+    crate::files::serve_file(std::path::Path::new(&file), range).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn file_endpoint() {
+        let dir = std::env::temp_dir().join(format!("xh-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.bin");
+        std::fs::write(&p, b"abcdefghij").unwrap();
+        let st = empty_state();
+        let mk = |id, status, file: Option<String>| DownloadInfo {
+            id,
+            server: "s".into(),
+            bot: "b".into(),
+            pack: 1,
+            status,
+            received: 0,
+            total: 0,
+            file,
+            error: None,
+        };
+        {
+            let mut m = st.downloads.lock().unwrap();
+            m.insert(1, mk(1, Status::Done, Some(p.display().to_string())));
+            m.insert(2, mk(2, Status::Running, None));
+        }
+        let (s, b) = get_req(router(st.clone()), "/api/downloads/1/file").await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "abcdefghij"));
+        let (s, _) = get_req(router(st.clone()), "/api/downloads/2/file").await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        let (s, _) = get_req(router(st.clone()), "/api/downloads/9/file").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let r = router(st)
+            .oneshot(
+                Request::get("/api/downloads/1/file")
+                    .header("range", "bytes=3-5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        let b = axum::body::to_bytes(r.into_body(), 100).await.unwrap();
+        assert_eq!(b.as_ref(), b"def");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     pub fn empty_state() -> AppState {
         AppState::new(Config {
