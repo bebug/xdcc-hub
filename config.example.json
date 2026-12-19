@@ -76,7 +76,8 @@
     "dcc_idle_timeout_secs": 60,
     "max_parallel_downloads": 8,
     "resume": true,
-    "resume_wait_secs": 10
+    "resume_wait_secs": 10,
+    "risky_files": "warn"
   },
   "bind": "127.0.0.1:8080"
 }

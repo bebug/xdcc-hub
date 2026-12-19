@@ -61,6 +61,9 @@ pub struct DownloadSettings {
     pub resume: bool,
     /// Seconds to wait for the bot's `DCC ACCEPT`; then the file is downloaded from the start.
     pub resume_wait_secs: u64,
+    /// Executable file types (exe, bat, apk, double extensions like film.mp4.exe ...): `warn`
+    /// (UI marks them red and asks first, default) or `block` (refused when the bot offers them).
+    pub risky_files: String,
 }
 
 impl DownloadSettings {
@@ -73,6 +76,8 @@ impl DownloadSettings {
                 max_file_size: self.max_file_size_mb.saturating_mul(1024 * 1024),
                 connect_timeout: Duration::from_secs(self.dcc_connect_timeout_secs),
                 idle_timeout: Duration::from_secs(self.dcc_idle_timeout_secs),
+                block_risky: crate::risk::RiskyMode::parse(&self.risky_files)
+                    == Some(crate::risk::RiskyMode::Block),
                 resume: self.resume,
                 resume_wait: Duration::from_secs(self.resume_wait_secs),
             },
@@ -131,6 +136,7 @@ impl Default for DownloadSettings {
             max_parallel_downloads: 8,
             resume: true,
             resume_wait_secs: 10,
+            risky_files: "warn".into(),
         }
     }
 }
@@ -339,6 +345,12 @@ impl Config {
             return bad(format!("download: {e}"));
         }
         let d = &self.download;
+        if crate::risk::RiskyMode::parse(&d.risky_files).is_none() {
+            return bad(format!(
+                "download.risky_files must be \"warn\" or \"block\", not '{}'",
+                d.risky_files
+            ));
+        }
         if d.max_file_size_mb == 0
             || d.dcc_connect_timeout_secs == 0
             || d.dcc_idle_timeout_secs == 0

@@ -47,6 +47,8 @@ pub struct DownloadInfo {
     pub error: Option<String>,
     /// Last queue message of the bot while `status == queued`.
     pub note: Option<String>,
+    /// Why the finished file looks dangerous (executable type, double extension), if it does.
+    pub risky: Option<String>,
     /// The finished file was removed by the cleanup job (older than `download.retention_secs`).
     pub expired: bool,
     /// Browser window (client id) that started the download; never sent to clients.
@@ -404,6 +406,7 @@ impl AppState {
             file: None,
             error: None,
             note: None,
+            risky: None,
             expired: false,
             owner,
         };
@@ -452,6 +455,9 @@ impl AppState {
                 }
                 match res {
                     Ok(Ok(path)) => {
+                        d.risky = path
+                            .file_name()
+                            .and_then(|n| crate::risk::risk(&n.to_string_lossy()));
                         d.status = Status::Done;
                         d.file = Some(path.display().to_string());
                         if d.total > 0 {
@@ -491,6 +497,29 @@ impl AppState {
         self.update(id, |d| d.status = Status::Cancelled);
         Ok(self.downloads.lock().unwrap().get(&id).cloned().unwrap())
     }
+}
+
+/// Browser hardening for every response (S6): no MIME sniffing, no referrer, no framing, and a
+/// content security policy that only allows the app's own scripts, styles and connections.
+/// Wrap the finished router (including the UI fallback) so that no response misses them.
+pub fn harden(app: Router) -> Router {
+    app.layer(axum::middleware::map_response(security_headers))
+}
+
+async fn security_headers(mut res: axum::response::Response) -> axum::response::Response {
+    use axum::http::HeaderValue;
+    const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; \
+        img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; \
+        form-action 'self'; frame-ancestors 'none'";
+    let h = res.headers_mut();
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("content-security-policy", HeaderValue::from_static(CSP));
+    res
 }
 
 pub fn router(state: AppState) -> Router {
@@ -534,6 +563,9 @@ async fn search(
     let q = p.q.map(|s| s.trim().to_string()).unwrap_or_default();
     if q.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "missing query parameter q"));
+    }
+    if q.chars().any(char::is_control) {
+        return Err((StatusCode::BAD_REQUEST, "invalid query"));
     }
     let results = search_all(&st.hub, &st.cfg.servers, &q, st.search_window).await;
     Ok(Json(SearchResponse { query: q, results }))
@@ -711,7 +743,11 @@ async fn create_download(
     Json(req): Json<NewDownload>,
 ) -> Result<(StatusCode, Json<DownloadInfo>), (StatusCode, &'static str)> {
     let owner = client_id(&headers, &cq)?;
-    if req.bot.trim().is_empty() || req.bot.contains(char::is_whitespace) {
+    if req.bot.trim().is_empty()
+        || req
+            .bot
+            .contains(|c: char| c.is_whitespace() || c.is_control())
+    {
         return Err((StatusCode::BAD_REQUEST, "invalid bot nick"));
     }
     if st.active_downloads() >= st.max_parallel {
@@ -845,6 +881,7 @@ mod tests {
             file,
             error: None,
             note: None,
+            risky: None,
             expired: false,
             owner: "testclient1".into(),
         };
@@ -908,6 +945,7 @@ mod tests {
             file: Some(file.display().to_string()),
             error: None,
             note: None,
+            risky: None,
             expired: false,
             owner: "testclient1".into(),
         };
@@ -995,6 +1033,7 @@ mod tests {
             file: None,
             error: None,
             note: None,
+            risky: None,
             expired: false,
             owner: "testclient1".into(),
         };
@@ -1023,6 +1062,65 @@ mod tests {
             post_json(router(st), "/api/downloads", body).await,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn every_response_carries_the_security_headers() {
+        let app = harden(router(empty_state()).fallback(|| async { "ui" }));
+        for uri in ["/api/health", "/api/downloads/9/file", "/nope"] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::get(uri)
+                        .header("x-client-id", "testclient1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let h = r.headers();
+            assert_eq!(h["x-content-type-options"], "nosniff", "{uri}");
+            assert_eq!(h["referrer-policy"], "no-referrer", "{uri}");
+            assert_eq!(h["x-frame-options"], "DENY", "{uri}");
+            let csp = h["content-security-policy"].to_str().unwrap();
+            assert!(
+                csp.contains("default-src 'self'") && csp.contains("frame-ancestors 'none'"),
+                "{csp}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn control_characters_in_queries_and_bot_names_are_refused() {
+        let st = empty_state();
+        // old GET endpoint: %0D%0A in the query
+        let (s, _) = get_req(
+            router(st.clone()),
+            "/api/search?q=big%0D%0APRIVMSG%20x%20:evil",
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = get_req(router(st.clone()), "/api/search?q=big%00").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // new POST endpoint
+        assert_eq!(
+            post_json(
+                router(st.clone()),
+                "/api/searches",
+                r#"{"q":"big\r\nQUIT"}"#
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        // bot nick with NUL / newline
+        for bot in ["Bot\\u0000", "Bot\\r\\nQUIT", "Bo t"] {
+            let body = format!(r#"{{"server":"s","bot":"{bot}","pack":1}}"#);
+            assert_eq!(
+                post_json(router(st.clone()), "/api/downloads", &body).await,
+                StatusCode::BAD_REQUEST,
+                "{bot}"
+            );
+        }
     }
 
     pub fn empty_state() -> AppState {
@@ -1103,6 +1201,7 @@ mod tests {
             file: None,
             error: None,
             note: None,
+            risky: None,
             expired: false,
             owner: "testclient1".into(),
         };
@@ -1143,6 +1242,7 @@ mod tests {
             file: None,
             error: None,
             note: None,
+            risky: None,
             expired: false,
             owner: "testclient1".into(),
         };
@@ -1196,6 +1296,7 @@ mod tests {
                 file: Some(p.display().to_string()),
                 error: None,
                 note: None,
+                risky: None,
                 expired: false,
                 owner: "windowAAAA".into(),
             },
@@ -1471,6 +1572,7 @@ mod tests {
             pack: n,
             size: "1MB".into(),
             name: format!("f{n}.mkv"),
+            risky: None,
         };
         assert_eq!(st.add_search_result(1, &hit(1, "B")), (true, false));
         assert_eq!(

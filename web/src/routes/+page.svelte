@@ -84,6 +84,8 @@
   }
 
   async function download(hit) {
+    // executable file types: make the user confirm (the server can also block them: risky_files=block)
+    if (hit.risky && !confirm(`${hit.name}\n\n⚠ ${hit.risky}\n\nDownload anyway?`)) return;
     const r = await fetch('/api/downloads', {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...hdr() },
@@ -239,9 +241,9 @@
       </thead>
       <tbody>
         {#each visible as hit (chipKey(hit) + hit.bot + hit.pack)}
-          <tr>
+          <tr class:risky={hit.risky}>
             <td aria-hidden="true">{typeIcon(hit.name)}</td>
-            <td class="name">{hit.name}</td><td><span class="badge">{hit.size}</span></td>
+            <td class="name">{hit.name}{#if hit.risky} <span class="warn-badge" title={hit.risky}>⚠ executable</span>{/if}</td><td><span class="badge">{hit.size}</span></td>
             <td><span class="tag">{hit.bot}</span></td>
             <td class="mono">#{hit.pack}</td><td><span class="tag">{hit.server}/{hit.channel}</span></td>
             <td>
@@ -279,6 +281,7 @@
             <button type="button" onclick={() => retry(d)} aria-label={`Retry ${d.id}`} title="Retry">↻</button>
           {/if}
         </div>
+        {#if d.risky}<span class="warn-badge" role="alert">⚠ {d.risky}</span>{/if}
         {#if d.status === 'queued' && d.note}<span class="note">Bot: {d.note}</span>{/if}
         {#if d.error}<span class="err">{d.error}</span>{/if}
       </div>
@@ -312,6 +315,8 @@
   .scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .scroll table { margin-top: 0; }
   .filter input { min-width: 12rem; }
+  tr.risky td { background: color-mix(in srgb, var(--err) 10%, transparent); }
+  .warn-badge { display: inline-block; font-size: 0.75rem; font-weight: 600; color: var(--err); border: 1px solid var(--err); border-radius: 6px; padding: 0 0.4rem; margin-left: 0.4rem; white-space: nowrap; }
   .expired { color: var(--muted); font-size: 0.85rem; }
   .shown { color: var(--muted); font-size: 0.85rem; }
   .dl { margin: 0.5rem 0; padding: 0.6rem 0.9rem; background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: var(--radius); }
@@ -394,6 +399,8 @@
     td:last-child { flex: 1 1 100%; margin-top: 0.3rem; }
     td:last-child button { width: 100%; }
     tbody tr:hover { background: var(--card); }
+    tr.risky { border-color: var(--err); }
+    tr.risky td { background: transparent; }
     .dl-meta { gap: 0.4rem 0.8rem; }
     .dl-head { flex-wrap: wrap; gap: 0.25rem 1rem; }
     .toasts { left: 0.75rem; right: 0.75rem; bottom: calc(0.75rem + env(safe-area-inset-bottom)); }

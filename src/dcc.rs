@@ -73,9 +73,60 @@ fn parse_ip(s: &str) -> Option<IpAddr> {
 /// Reduce an offered name to a safe single path component (no dirs, no `..`, no NUL).
 pub fn sanitize_filename(name: &str) -> Option<String> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let clean: String = base.chars().filter(|c| !c.is_control()).collect();
-    let clean = clean.trim().trim_start_matches('.').to_string();
-    (!clean.is_empty()).then_some(clean)
+    let clean: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !is_invisible(*c))
+        .collect();
+    let clean = clean
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' ']);
+    if clean.is_empty() {
+        return None;
+    }
+    let mut clean = truncate_name(clean, MAX_NAME_BYTES);
+    // Windows device names (CON, NUL, COM1 ...) are unusable there, even with an extension
+    let stem = clean.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved {
+        clean.insert(0, '_');
+    }
+    Some(clean)
+}
+
+/// Longest name we create: 255 bytes (ext4 limit) minus ".part" and a " (999)" counter.
+const MAX_NAME_BYTES: usize = 255 - 5 - 6;
+
+/// Format characters that change how a name is displayed without being visible: bidi overrides
+/// (U+202E "evil\u{202E}gpj.exe" shows as "evilexe.jpg"), zero-width characters, joiners,
+/// invisible operators, BOM, soft hyphen and the tag block.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180E}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+        | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E007F}'
+        | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// Cut `name` to at most `max` bytes on a character boundary, keeping the extension.
+fn truncate_name(name: &str, max: usize) -> String {
+    if name.len() <= max {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && name.len() - i <= 16 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let mut cut = max.saturating_sub(ext.len());
+    while !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{ext}", &stem[..cut])
 }
 
 /// Download progress snapshot (`total` is 0 if the sender didn't announce a size).
@@ -188,6 +239,8 @@ pub struct DccLimits {
     pub connect_timeout: Duration,
     /// A transfer is aborted when no data arrives for this long.
     pub idle_timeout: Duration,
+    /// Refuse offers whose file name looks like an executable (`download.risky_files = block`).
+    pub block_risky: bool,
     /// Try `DCC RESUME` when a partial file of the same name is left over.
     pub resume: bool,
     /// How long to wait for the bot's `DCC ACCEPT` before downloading from the start instead.
@@ -201,6 +254,7 @@ impl Default for DccLimits {
             max_file_size: 20 * 1024 * 1024 * 1024,
             connect_timeout: Duration::from_secs(20),
             idle_timeout: Duration::from_secs(60),
+            block_risky: false,
             resume: true,
             resume_wait: Duration::from_secs(10),
         }
@@ -252,6 +306,14 @@ pub fn check_offer(offer: &DccSend, limits: &DccLimits) -> Result<()> {
             "file is too large: {} bytes announced, limit is {} (download.max_file_size_mb)",
             offer.size,
             limits.max_file_size
+        );
+    }
+    if limits.block_risky
+        && let Some(why) = crate::risk::risk(&offer.filename)
+    {
+        bail!(
+            "blocked: {} - {why} (download.risky_files = block)",
+            offer.filename
         );
     }
     if !offer.is_passive() && !limits.allow_private && !ip_is_public(offer.ip) {
@@ -343,6 +405,7 @@ async fn create_unique(dir: &Path, name: &str) -> Result<(File, PathBuf, PathBuf
         match tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o644) // never executable
             .open(&part)
             .await
         {
@@ -679,6 +742,49 @@ mod tests {
     }
 
     #[test]
+    fn invisible_and_overlong_names_are_cleaned() {
+        assert_eq!(
+            sanitize_filename("evil\u{202E}gpj.exe").as_deref(),
+            Some("evilgpj.exe")
+        );
+        assert_eq!(
+            sanitize_filename("a\u{200B}b\u{200D}c\u{FEFF}.mkv").as_deref(),
+            Some("abc.mkv")
+        );
+        assert_eq!(
+            sanitize_filename("x\u{2066}y\u{2069}.txt").as_deref(),
+            Some("xy.txt")
+        );
+        assert_eq!(
+            sanitize_filename("tag\u{E0041}.bin").as_deref(),
+            Some("tag.bin")
+        );
+        // trailing dots/spaces are dropped, reserved device names get a prefix
+        assert_eq!(sanitize_filename("name. . ").as_deref(), Some("name"));
+        assert_eq!(sanitize_filename("CON.txt").as_deref(), Some("_CON.txt"));
+        assert_eq!(sanitize_filename("com3").as_deref(), Some("_com3"));
+        assert_eq!(sanitize_filename("COM0.txt").as_deref(), Some("COM0.txt"));
+        assert_eq!(
+            sanitize_filename("console.txt").as_deref(),
+            Some("console.txt")
+        );
+        assert_eq!(sanitize_filename("\u{202E}\u{200B}"), None);
+        // length: a 400 byte name keeps its extension and stays within the limit incl. ".part" + counter
+        let long = format!("{}.mkv", "x".repeat(400));
+        let n = sanitize_filename(&long).unwrap();
+        assert!(
+            n.ends_with(".mkv") && n.len() + ".part".len() + " (999)".len() <= 255,
+            "{}",
+            n.len()
+        );
+        // multi-byte characters are never split
+        let uni = format!("{}.mp4", "ä".repeat(200));
+        let n = sanitize_filename(&uni).unwrap();
+        assert!(n.is_char_boundary(n.len()) && n.len() <= 244 && n.ends_with(".mp4"));
+        assert_eq!(n.chars().filter(|c| *c != 'ä').collect::<String>(), ".mp4");
+    }
+
+    #[test]
     fn rejects_garbage_and_traversal() {
         assert!(parse_dcc_send("DCC CHAT chat 1 2").is_none());
         assert!(parse_dcc_send("DCC SEND f notanip 1 2").is_none());
@@ -754,6 +860,39 @@ mod tests {
         }
         let accepted = tokio::time::timeout(Duration::from_millis(200), l.accept()).await;
         assert!(accepted.is_err(), "no connection may be attempted");
+    }
+
+    #[test]
+    fn risky_files_are_blocked_only_in_block_mode() {
+        let o = offer(1, "film.mp4.exe", 10);
+        assert!(check_offer(&o, &lax()).is_ok(), "warn mode lets it through");
+        let strict = DccLimits {
+            block_risky: true,
+            allow_private: true,
+            ..Default::default()
+        };
+        let e = check_offer(&o, &strict).unwrap_err().to_string();
+        assert!(
+            e.contains("blocked") && e.contains("double extension"),
+            "{e}"
+        );
+        assert!(check_offer(&offer(1, "film.mkv", 10), &strict).is_ok());
+    }
+
+    #[tokio::test]
+    async fn downloaded_files_are_never_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("mode");
+        let (tx, _rx) = watch::channel(Progress::default());
+        let port = sender(100, false).await;
+        let p = download(&offer(port, "tool.sh", 100), &dir, &tx, &lax(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o111,
+            0,
+            "no execute bit"
+        );
     }
 
     #[tokio::test]

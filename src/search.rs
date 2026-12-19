@@ -13,6 +13,8 @@ pub struct SearchResult {
     pub pack: u32,
     pub size: String,
     pub name: String,
+    /// Why the file name looks dangerous (executable type, double extension), if it does.
+    pub risky: Option<String>,
 }
 
 /// Per-channel parser built from the config's `result_pattern`.
@@ -50,13 +52,15 @@ impl ResultParser {
             pack: c.name("pack")?.as_str().parse().ok()?,
             size: c.name("size")?.as_str().trim().into(),
             name: c.name("name")?.as_str().trim().into(),
+            risky: crate::risk::risk(c.name("name")?.as_str().trim()),
         })
     }
 }
 
 /// Render the channel's search command template for a query.
 pub fn render_command(template: &str, query: &str) -> String {
-    template.replace("{query}", query.trim())
+    // S4: a query can never end the line and start another command
+    template.replace("{query}", query.replace(['\r', '\n', '\0'], " ").trim())
 }
 
 /// Remove IRC colour (\x03NN,MM), bold, underline, reverse, reset codes.

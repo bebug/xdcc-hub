@@ -73,6 +73,9 @@ results become cards, the server list folds away, and buttons are finger sized.
   and continues at that byte. A bot that does not answer within `resume_wait_secs` gets a normal full
   download instead (the old partial file is discarded). Cancel and hard errors (size limit) delete the
   partial file. Partial files older than `retention_secs` are removed by the cleanup job.
+- `download.risky_files` (`"warn"` default | `"block"`): file names with executable types (exe, msi, bat, apk,
+  sh ... or a double extension like `film.mp4.exe`) are marked red and need a confirmation in the UI;
+  `block` refuses them when the bot offers them. See [`SECURITY.md`](SECURITY.md) for the threat model.
 - `download`: `retention_secs` (default 3600: a background job deletes files in `download_dir` that are
   older than this; 0 = keep forever. Treat `download_dir` as an app-owned cache: it only removes regular,
   non-hidden files directly in it, never sub-directories or symlinks; the UI shows "File removed (expired)"),

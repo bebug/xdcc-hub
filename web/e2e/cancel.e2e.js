@@ -8,6 +8,11 @@ const cfg = JSON.parse(fs.readFileSync(new URL('./testbed.config.json', import.m
 const dlDir = path.resolve(new URL('../..', import.meta.url).pathname, cfg.download_dir);
 const leftovers = () => (fs.existsSync(dlDir) ? fs.readdirSync(dlDir).filter((f) => f.startsWith('Slow.Test')) : []);
 
+// earlier runs may have left finished files behind (names are never overwritten: "name (1).bin")
+test.beforeEach(() => {
+  for (const f of leftovers()) fs.rmSync(path.join(dlDir, f), { force: true });
+});
+
 async function startSlowDownload(page) {
   await page.getByRole('searchbox', { name: 'Search' }).fill('slow');
   await page.getByRole('button', { name: 'Search' }).click();

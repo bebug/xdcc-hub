@@ -32,6 +32,7 @@ python3 testenv/smoke.py    # sanity check: search + DCC download of 4,000,000 b
 | BulkBot | `#bulk` | 80 hits for "bulk" (UI scroll/filter tests) |
 | FlakyBot | `#flaky` | cuts the first transfer of a file after 1.5 MB (`XDCC_DROP_AT`); supports RESUME |
 | NoResumeBot | `#noresume` | same, but ignores `DCC RESUME` (`XDCC_NORESUME=1`) |
+| RiskyBot | `#risky` | executable-looking names (`.mp4.exe`, `.msi`) next to a harmless `.jpg` (security tests) |
 | SlowBot | `#slow` | 4 MB at 200 kB/s (~20 s), for cancel tests |
 
 Bot environment variables: `XDCC_RATE` (bytes/s throttle, e.g. for cancel tests), `XDCC_REPLY=notice|private`

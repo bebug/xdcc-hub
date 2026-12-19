@@ -12,6 +12,7 @@ mod files;
 mod irc;
 mod livesearch;
 mod mdns;
+mod risk;
 mod search;
 mod static_files;
 mod status;
@@ -38,7 +39,7 @@ async fn main() -> Result<()> {
     let mdns_name = cfg.mdns.as_ref().map(|m| m.name.clone());
     let state = api::AppState::new(cfg);
     state.spawn_cleanup();
-    let app = api::router(state).fallback(static_files::static_handler);
+    let app = api::harden(api::router(state).fallback(static_files::static_handler));
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("binding {bind}"))?;

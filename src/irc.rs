@@ -60,15 +60,26 @@ impl Message {
     }
 }
 
+/// Remove CR, LF and NUL (they would end the line and let the rest act as a second command).
+fn clean(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains(['\r', '\n', '\0']) {
+        std::borrow::Cow::Owned(s.replace(['\r', '\n', '\0'], " "))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 impl fmt::Display for Message {
     /// Serializes without CRLF. The last param gets a `:` if it needs one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // S4: one Message is exactly one IRC line, whatever the params contain
         if let Some(p) = &self.prefix {
-            write!(f, ":{p} ")?;
+            write!(f, ":{} ", clean(p))?;
         }
-        write!(f, "{}", self.command)?;
+        write!(f, "{}", clean(&self.command))?;
         let last = self.params.len().saturating_sub(1);
         for (i, p) in self.params.iter().enumerate() {
+            let p = &clean(p);
             if i == last && (p.is_empty() || p.contains(' ') || p.starts_with(':')) {
                 write!(f, " :{p}")?;
             } else {
@@ -82,6 +93,18 @@ impl fmt::Display for Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serializer_never_emits_a_second_line() {
+        let m = Message::new("PRIVMSG", &["#a", "hi\r\nPRIVMSG victim :evil\nQUIT\0x"]);
+        let line = m.to_string();
+        assert!(!line.contains(['\r', '\n', '\0']), "{line:?}");
+        assert!(line.starts_with("PRIVMSG #a :hi"), "{line}");
+        // also in the command and in params that are not the last one
+        let m = Message::new("PRIVMSG\r\nQUIT", &["#a\nJOIN #x", "t"]);
+        assert!(!m.to_string().contains(['\r', '\n']));
+        assert_eq!(m.to_string().lines().count(), 1);
+    }
 
     #[test]
     fn parses_privmsg_with_prefix() {
