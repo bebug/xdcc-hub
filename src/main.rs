@@ -19,6 +19,7 @@ mod status;
 mod supervisor;
 mod tls;
 mod transfer;
+mod webauth;
 
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -37,9 +38,25 @@ async fn main() -> Result<()> {
         .or_else(|| cfg.bind.clone())
         .unwrap_or_else(|| "127.0.0.1:8080".into());
     let mdns_name = cfg.mdns.as_ref().map(|m| m.name.clone());
+    let web_auth = match &cfg.web_auth {
+        Some(w) => Some(
+            w.resolve()
+                .map_err(anyhow::Error::msg)
+                .context("web_auth")?,
+        ),
+        None => None,
+    };
     let state = api::AppState::new(cfg);
     state.spawn_cleanup();
-    let app = api::harden(api::router(state).fallback(static_files::static_handler));
+    let mut app = api::router(state).fallback(static_files::static_handler);
+    match &web_auth {
+        Some(c) => app = webauth::protect(app, c.clone()),
+        None if !is_loopback_bind(&bind) => tracing::warn!(
+            "listening on {bind} without a login: everybody on the network can use the app (set web_auth in the config)"
+        ),
+        None => {}
+    }
+    let app = api::harden(app);
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
@@ -60,4 +77,21 @@ async fn main() -> Result<()> {
     };
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Does `bind` (`ip:port`) only accept connections from this machine?
+fn is_loopback_bind(bind: &str) -> bool {
+    bind.parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| a.ip().is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn loopback_detection() {
+        assert!(super::is_loopback_bind("127.0.0.1:8080"));
+        assert!(super::is_loopback_bind("[::1]:8080"));
+        assert!(!super::is_loopback_bind("0.0.0.0:8080"));
+        assert!(!super::is_loopback_bind("192.168.1.8:8080"));
+    }
 }

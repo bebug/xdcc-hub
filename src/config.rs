@@ -22,6 +22,9 @@ pub struct Config {
     /// Announce the app as `<name>.local` on the local network (multicast DNS).
     #[serde(default)]
     pub mdns: Option<Mdns>,
+    /// Optional HTTP Basic login for the whole web interface (UI, API, downloads).
+    #[serde(default)]
+    pub web_auth: Option<crate::webauth::WebAuthConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -323,6 +326,11 @@ impl Config {
                 "mdns.name '{}' must be a DNS label: a-z, 0-9 and '-' (max 63 characters)",
                 m.name
             ));
+        }
+        if let Some(w) = &self.web_auth
+            && let Err(e) = w.validate()
+        {
+            return bad(e);
         }
         if let Some(b) = &self.bind
             && b.parse::<std::net::SocketAddr>().is_err()

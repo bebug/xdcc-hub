@@ -37,9 +37,23 @@ The app then listens on all interfaces and announces itself via multicast DNS, s
 Wi-Fi) can open `http://xdcc.local:8080`. The responder is built in (no avahi or root needed) and
 works next to an existing avahi/Bonjour daemon. iPhones/Macs/Linux resolve `.local` names out of the
 box; some Android versions do not: use the printed IP address (`http://192.168.x.y:8080`) there.
-Port 80 would need privileges, so the URL keeps its port. Anyone on that network can use the app (there
-is still no login), so do this only on a network you trust. The UI is responsive: on phones the
+Port 80 would need privileges, so the URL keeps its port. Without a login anyone on that network can use the app, so either add one (below) or do this only on a
+network you trust. The UI is responsive: on phones the
 results become cards, the server list folds away, and buttons are finger sized.
+
+### Optional login (HTTP Basic)
+
+```json
+"web_auth": { "user": "florian", "password_env": "XDCC_HUB_PASSWORD" }
+```
+
+or `"password": "..."` directly in the file. With `password_env` the secret stays out of `config.json`:
+start the app with `XDCC_HUB_PASSWORD='...' ./target/release/xdcc-hub config.json`. Browsers (also on the
+phone) then ask for user and password once and remember them. It covers the UI, the API, live updates
+and file downloads; only `GET /api/health` stays open. Failed logins are delayed (~0.7 s) and logged.
+Basic auth sends the password with every request in clear text: it keeps casual visitors out of your
+home network, it does not protect against someone who can sniff the traffic (put TLS in front for that).
+Without `web_auth` and with a non-local `bind` the app logs a warning at start.
 
 ## Configuration (short version)
 

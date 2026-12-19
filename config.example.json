@@ -79,5 +79,9 @@
     "resume_wait_secs": 10,
     "risky_files": "warn"
   },
-  "bind": "127.0.0.1:8080"
+  "bind": "127.0.0.1:8080",
+  "web_auth": {
+    "user": "change-me",
+    "password_env": "XDCC_HUB_PASSWORD"
+  }
 }

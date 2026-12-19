@@ -7,9 +7,9 @@ what it deliberately does not, and how to run it sensibly.
 
 - **XDCC bots and the people behind them are untrusted.** Everything a bot or an IRC server sends
   (file names, sizes, DCC offers, search results) is treated as hostile input.
-- **Other devices on your LAN are trusted.** There is no login. With `"bind": "0.0.0.0:8080"` (needed
-  for phone access) everybody who can reach the port can search, download and fetch files. Do not
-  expose the port to the Internet and do not run it on a shared or guest network.
+- **Other devices on your LAN are trusted.** Unless you configure `web_auth`, there is no login: with
+  `"bind": "0.0.0.0:8080"` (needed for phone access) everybody who can reach the port can search, download
+  and fetch files. Do not expose the port to the Internet and do not run it on a shared or guest network.
 - **The files you download are your responsibility.** The app does not scan content.
 
 ## What the app does about untrusted bots
@@ -27,6 +27,8 @@ what it deliberately does not, and how to run it sensibly.
 
 ## Recommendations
 
+- Set `web_auth` (HTTP Basic) as soon as `bind` is not `127.0.0.1`; prefer `password_env` over a password in the file.
+  Basic auth is not encrypted: it stops casual access, not someone who can sniff your network traffic.
 - Keep `bind` at `127.0.0.1:8080` unless you need other devices; use `0.0.0.0` only in a network you trust.
 - Give `download_dir` its own directory: the cleanup job deletes old regular files in it.
 - Mount the download directory `noexec` if you can, and open downloaded files in a sandbox or VM.
@@ -39,8 +41,10 @@ what it deliberately does not, and how to run it sensibly.
 
 ## Known limits (not implemented)
 
-- **No authentication or Host-header check** (decision of the owner for the home network). Anybody on the
-  network can use the app; a DNS-rebinding attack from a web page in your browser is not prevented.
+- **Authentication is optional and basic** (`web_auth`): one shared user, no sessions, no rate limiting beyond
+  a ~0.7 s delay per failed attempt, password in clear text on the wire (no TLS in the app itself).
+- **No Host-header check:** a DNS-rebinding attack from a web page in your browser is only stopped when
+  `web_auth` is on (the browser does not send your credentials to the attacker's name).
 - **No virus scanning.** The executable warning is based on the file name only; archives and documents can
   be malicious as well.
 - **DCC transfers are not encrypted** (SDCC is not supported); IRC traffic is encrypted with `tls: true`.

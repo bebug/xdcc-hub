@@ -929,6 +929,7 @@ mod tests {
         let st = AppState::new(Config {
             bind: None,
             mdns: None,
+            web_auth: None,
             download_dir: dir.display().to_string(),
             servers: vec![],
             search: Default::default(),
@@ -993,6 +994,7 @@ mod tests {
         let mut cfg = Config {
             bind: None,
             mdns: None,
+            web_auth: None,
             download_dir: dir.display().to_string(),
             servers: vec![],
             search: Default::default(),
@@ -1014,6 +1016,7 @@ mod tests {
         let st = AppState::new(Config {
             bind: None,
             mdns: None,
+            web_auth: None,
             download_dir: "d".into(),
             servers: vec![],
             search: Default::default(),
@@ -1127,6 +1130,7 @@ mod tests {
         AppState::new(Config {
             bind: None,
             mdns: None,
+            web_auth: None,
             download_dir: "d".into(),
             servers: vec![],
             search: Default::default(),
@@ -1491,6 +1495,7 @@ mod tests {
         let st = AppState::new(Config {
             bind: None,
             mdns: None,
+            web_auth: None,
             download_dir: dir.display().to_string(),
             servers: vec![crate::supervisor::tests::server_json(port, "me", &["#a"])],
             search: Default::default(),
@@ -1551,6 +1556,7 @@ mod tests {
         let mut cfg = Config {
             bind: None,
             mdns: None,
+            web_auth: None,
             download_dir: "d".into(),
             servers: vec![],
             search: Default::default(),
