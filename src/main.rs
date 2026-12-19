@@ -9,6 +9,7 @@ mod files;
 mod irc;
 mod livesearch;
 mod search;
+mod static_files;
 mod supervisor;
 mod transfer;
 
@@ -25,7 +26,7 @@ async fn main() -> Result<()> {
 
     let cfg = config::Config::load(Path::new(&cfg_path))
         .with_context(|| format!("loading {cfg_path}"))?;
-    let app = api::router(api::AppState::new(cfg));
+    let app = api::router(api::AppState::new(cfg)).fallback(static_files::static_handler);
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
