@@ -1,36 +1,21 @@
-# docker compose up -d --build        (first start creates ./data/config.json from the default)
+# mkdir data && sudo chown 1000:1000 data     (once; the user/group must match XDCC_UID/XDCC_GID below)
+# docker compose up -d --build                (the first start creates ./data/config.json from the default)
 #
 # This file is for running it at home and keeping everything in ./data (the plain image needs no compose:
 # `docker run -p 8741:8741 xdcc-hub` works as it is, see the README).
 # Host networking is used because mDNS (xdcc.local) needs it, and passive DCC needs reachable ports. Linux only.
 services:
-  # Docker creates a missing ./data as root: give it to XDCC_UID:XDCC_GID before the hub starts
-  init-data:
-    image: xdcc-hub:local
-    pull_policy: never # built by the xdcc-hub service below
-    user: "0:0"
-    network_mode: none
-    entrypoint: ["/bin/sh", "/app/fix-perms.sh"]
-    environment:
-      XDCC_UID: "${XDCC_UID:-1000}"
-      XDCC_GID: "${XDCC_GID:-1000}"
-    volumes:
-      - ./data:/data
-    restart: "no"
-
   xdcc-hub:
     build: .
     image: xdcc-hub:local
     container_name: xdcc-hub
     restart: unless-stopped
     network_mode: host
-    depends_on:
-      init-data:
-        condition: service_completed_successfully
-    # run as your own user so ./data belongs to you (override in .env: XDCC_UID / XDCC_GID)
+    # ./data must exist and belong to this user/group (default 1000:1000, override in .env: XDCC_UID / XDCC_GID):
+    #   mkdir data && sudo chown 1000:1000 data
     user: "${XDCC_UID:-1000}:${XDCC_GID:-1000}"
     environment:
-      # 127.0.0.1:8741 = this machine only. For other devices use 0.0.0.0:8741 AND set web_auth in data/config.json
+      # 127.0.0.1:8741 = this machine only. For other devices use 0.0.0.0:8741 (a login is generated and printed in the log)
       XDCC_BIND: "${XDCC_BIND:-127.0.0.1:8741}"
     volumes:
       - ./data:/data

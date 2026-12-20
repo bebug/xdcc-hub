@@ -18,8 +18,8 @@ docker logs xdcc-hub                                       # prints the web logi
 
 Open `http://<host>:8741`. The first start creates nicks (random, one per server) and registers them with NickServ; after
 `docker rm` the next container starts with new ones, and downloads are gone with it. To keep them add
-`-v xdcc-data:/data` (a named volume works for every user; a bind mount needs `--user $(id -u):$(id -g)` and a folder you own,
-otherwise the image falls back to a temporary directory and says so in the log). To edit the config: `docker cp xdcc-hub:/data/config.json .`,
+`-v xdcc-data:/data` (a named volume works for every user; a bind mount needs a folder that belongs to the user the container runs as,
+default uid/gid 10001, or pass `--user $(id -u):$(id -g)`; otherwise the image falls back to a temporary directory and says so in the log). To edit the config: `docker cp xdcc-hub:/data/config.json .`,
 change it, `docker run ... -v $PWD/config.json:/data/config.json` (or copy it into the volume).
 
 - **Login:** on a network address the container generates a login and prints it. Choose your own with
@@ -34,19 +34,41 @@ change it, `docker run ... -v $PWD/config.json:/data/config.json` (or copy it in
 - The image runs as a normal user, contains the hub binary and the default config (`docker/config.default.json`, the same servers as
   `config.json`), and never the `config.json` of your working copy (`.dockerignore`).
 
-**Build it yourself and keep everything in `./data`** (Compose, host networking):
+**Keep everything in `./data`** (build it yourself, Compose, host networking). Create the folder first and give it to the
+user and group the container runs as (default `1000:1000`; Docker would create a missing folder as root, and the hub could not write there):
 
 ```bash
 git clone https://github.com/bebug/xdcc-hub.git && cd xdcc-hub
-cp .env.example .env          # set XDCC_UID/XDCC_GID to your normal user (`id -u` / `id -g`; not 0)
-docker compose up -d --build  # builds the UI and the binary inside the image (a few minutes the first time)
+mkdir data && sudo chown 1000:1000 data     # another user: put XDCC_UID/XDCC_GID into .env (cp .env.example .env), `id -u` / `id -g`
+docker compose up -d --build                # builds the UI and the binary inside the image (a few minutes the first time)
 docker compose logs -f
 ```
 
-`./data` holds `config.json`, `accounts.json` (generated nicks and NickServ passwords: keep it private) and `downloads/`. A small
-init step gives it to `XDCC_UID:XDCC_GID` on every start (Docker creates a missing folder as root). The compose file binds
-`127.0.0.1:8741`; for other devices set `XDCC_BIND=0.0.0.0:8741` in `.env` (a login is generated and printed). Update:
-`git pull && docker compose up -d --build`. Without Docker Compose: `docker build -t xdcc-hub .` gives the same image.
+`docker-compose.yml`:
+
+```yaml
+services:
+  xdcc-hub:
+    build: .
+    image: xdcc-hub:local
+    container_name: xdcc-hub
+    restart: unless-stopped
+    network_mode: host
+    # ./data must exist and belong to this user/group (default 1000:1000, override in .env: XDCC_UID / XDCC_GID):
+    #   mkdir data && sudo chown 1000:1000 data
+    user: "${XDCC_UID:-1000}:${XDCC_GID:-1000}"
+    environment:
+      # 127.0.0.1:8741 = this machine only. For other devices use 0.0.0.0:8741 (a login is generated and printed in the log)
+      XDCC_BIND: "${XDCC_BIND:-127.0.0.1:8741}"
+    volumes:
+      - ./data:/data
+    stop_grace_period: 20s # the hub says QUIT to every IRC server before it exits
+```
+
+`./data` holds `config.json` (created from the default on the first start), `accounts.json` (generated nicks and NickServ passwords:
+keep it private) and `downloads/`. It binds `127.0.0.1:8741`; for other devices set `XDCC_BIND=0.0.0.0:8741` in `.env` (a login is
+generated and printed in the log). Update: `git pull && docker compose up -d --build`. Without Docker Compose, `docker build -t xdcc-hub .`
+gives the same image; then `docker run -d --user 1000:1000 -v "$PWD/data:/data" -p 8741:8741 xdcc-hub`.
 
 ## Build and run
 

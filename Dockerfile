@@ -28,8 +28,8 @@ RUN groupadd -g 10001 xdcc && useradd -u 10001 -g 10001 -M -d /data -s /usr/sbin
     && mkdir -p /app /data && chown xdcc:xdcc /data
 COPY --from=build /src/target/release/xdcc-hub /app/xdcc-hub
 COPY docker/config.default.json /app/config.default.json
-COPY docker/entrypoint.sh docker/fix-perms.sh /app/
-RUN chmod 0755 /app/entrypoint.sh /app/fix-perms.sh /app/xdcc-hub
+COPY docker/entrypoint.sh /app/entrypoint.sh
+RUN chmod 0755 /app/entrypoint.sh /app/xdcc-hub
 
 # config.json, accounts.json (generated nicks and NickServ passwords!) and downloads/ live here. No VOLUME on
 # purpose: `docker run` works as it is (nothing is kept after `docker rm`); add `-v xdcc-data:/data` to keep it.
