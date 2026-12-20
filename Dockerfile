@@ -23,6 +23,13 @@ RUN touch src/main.rs && cargo build --release --locked
 
 # ---- 3) runtime ---------------------------------------------------------------------------------
 FROM debian:bookworm-slim
+ARG VERSION=dev
+# ties the image to the repository on ghcr.io (package page, permissions)
+LABEL org.opencontainers.image.source="https://github.com/bebug/xdcc-hub" \
+      org.opencontainers.image.title="xdcc-hub" \
+      org.opencontainers.image.description="Search several IRC networks for XDCC packs and download them from a web UI" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="$VERSION"
 # the hub is a single binary; the health check uses bash's /dev/tcp (no curl needed)
 RUN groupadd -g 10001 xdcc && useradd -u 10001 -g 10001 -M -d /data -s /usr/sbin/nologin xdcc \
     && mkdir -p /app /data && chown xdcc:xdcc /data

@@ -3,6 +3,7 @@
 .env
 accounts.json
 /data
+/dist
 web/screens/
 
 # Local agent/working notes (personal, not for other developers)

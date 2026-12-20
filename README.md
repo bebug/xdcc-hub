@@ -12,9 +12,11 @@ Backend: Rust (tokio, axum). Frontend: SvelteKit (static build, embedded into th
 **Just the image** (no compose, no files; it ships a working default config):
 
 ```bash
-docker run -d --name xdcc-hub -p 8741:8741 xdcc-hub        # or your registry's name for it
+docker run -d --name xdcc-hub -p 8741:8741 ghcr.io/bebug/xdcc-hub:latest
 docker logs xdcc-hub                                       # prints the web login (user xdcc, a random password)
 ```
+
+No registry access? Every release has the image as a file: `gunzip -c xdcc-hub-<version>-image.tar.gz | docker load`.
 
 Open `http://<host>:8741`. The first start creates nicks (random, one per server) and registers them with NickServ; after
 `docker rm` the next container starts with new ones, and downloads are gone with it. To keep them add
@@ -68,7 +70,7 @@ services:
 `./data` holds `config.json` (created from the default on the first start), `accounts.json` (generated nicks and NickServ passwords:
 keep it private) and `downloads/`. It binds `127.0.0.1:8741`; for other devices set `XDCC_BIND=0.0.0.0:8741` in `.env` (a login is
 generated and printed in the log). Update: `git pull && docker compose up -d --build`. Without Docker Compose, `docker build -t xdcc-hub .`
-gives the same image; then `docker run -d --user 1000:1000 -v "$PWD/data:/data" -p 8741:8741 xdcc-hub`.
+gives the same image; then `docker run -d --user 1000:1000 -v "$PWD/data:/data" -p 8741:8741 xdcc-hub:local`.
 
 ## Build and run
 
@@ -260,3 +262,9 @@ run `testenv/setup.sh` once (downloads Ergo), then `testenv/start-testbed.sh`. N
 ## License
 
 [MIT](LICENSE). Use at your own risk, see the note at the top.
+
+## Releasing (maintainer)
+
+`scripts/release.sh <version>` checks the tree and the version in `Cargo.toml`, runs the tests, builds the image
+(`ghcr.io/bebug/xdcc-hub:<version>` and `:latest`), saves it as `dist/xdcc-hub-<version>-image.tar.gz` and tags `v<version>`; `PUSH=1` also
+pushes the image and the tag and creates the GitHub release (needs `docker login ghcr.io` and the `gh` CLI). Release notes: `RELEASE_NOTES.md`.
