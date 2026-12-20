@@ -31,11 +31,12 @@ COPY docker/config.default.json /app/config.default.json
 COPY docker/entrypoint.sh docker/fix-perms.sh /app/
 RUN chmod 0755 /app/entrypoint.sh /app/fix-perms.sh /app/xdcc-hub
 
-# config.json, accounts.json (generated nicks and NickServ passwords!) and downloads/ live here
+# config.json, accounts.json (generated nicks and NickServ passwords!) and downloads/ live here. No VOLUME on
+# purpose: `docker run` works as it is (nothing is kept after `docker rm`); add `-v xdcc-data:/data` to keep it.
 WORKDIR /data
-VOLUME ["/data"]
 USER 10001:10001
-ENV XDCC_BIND=127.0.0.1:8741
+# all addresses: inside a container this is what makes `-p 8741:8741` work (the entrypoint then adds a login)
+ENV XDCC_BIND=0.0.0.0:8741
 EXPOSE 8741
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD ["/bin/bash", "-c", "p=${XDCC_BIND##*:}; exec 3<>/dev/tcp/127.0.0.1/${p:-8741}"]

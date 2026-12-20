@@ -42,7 +42,12 @@ async fn main() -> Result<()> {
         .or_else(|| cfg.bind.clone())
         .unwrap_or_else(|| "127.0.0.1:8080".into());
     let mdns_name = cfg.mdns.as_ref().map(|m| m.name.clone());
-    let web_auth = match &cfg.web_auth {
+    // the config file wins; the environment is the fallback (container images)
+    let env_auth = webauth::from_env(
+        std::env::var("XDCC_HUB_WEB_USER").ok().as_deref(),
+        std::env::var("XDCC_HUB_WEB_PASSWORD").ok().as_deref(),
+    );
+    let web_auth = match cfg.web_auth.as_ref().or(env_auth.as_ref()) {
         Some(w) => Some(
             w.resolve()
                 .map_err(anyhow::Error::msg)

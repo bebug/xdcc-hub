@@ -13,6 +13,18 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Login from the environment (`XDCC_HUB_WEB_USER`, default `xdcc`, and `XDCC_HUB_WEB_PASSWORD`), used when the
+/// config file has no `web_auth` section: lets a container image be protected without editing a file.
+/// No password (or an empty one) means no login.
+pub fn from_env(user: Option<&str>, password: Option<&str>) -> Option<WebAuthConfig> {
+    let password = password.filter(|p| !p.is_empty())?;
+    Some(WebAuthConfig {
+        user: user.filter(|u| !u.is_empty()).unwrap_or("xdcc").to_string(),
+        password: Some(password.to_string()),
+        password_env: None,
+    })
+}
+
 /// `web_auth` section of the config.
 #[derive(Clone, Deserialize)]
 pub struct WebAuthConfig {
@@ -301,5 +313,31 @@ mod tests {
         }
         // the liveness probe stays open
         assert_eq!(call("/api/health", None).await.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn login_from_the_environment() {
+        assert!(from_env(Some("me"), None).is_none());
+        assert!(
+            from_env(None, Some("")).is_none(),
+            "an empty password is no login"
+        );
+        let c = from_env(None, Some("s3cret")).unwrap();
+        assert_eq!(
+            (c.user.as_str(), c.password.as_deref()),
+            ("xdcc", Some("s3cret"))
+        );
+        assert_eq!(from_env(Some("bob"), Some("x")).unwrap().user, "bob");
+        assert_eq!(from_env(Some(""), Some("x")).unwrap().user, "xdcc");
+        assert!(
+            from_env(Some("a:b"), Some("x")).unwrap().resolve().is_err(),
+            "the same checks as for the config file"
+        );
+        assert!(
+            from_env(None, Some("line\nbreak"))
+                .unwrap()
+                .resolve()
+                .is_err()
+        );
     }
 }

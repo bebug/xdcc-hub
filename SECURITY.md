@@ -26,6 +26,7 @@ what it deliberately does not, and how to run it sensibly.
 | Known malware in a download | Optional ClamAV scan of every finished file (`download.scan.enabled`, off by default): infected files are deleted or quarantined and the download fails; clean files are marked. |
 | Streaming while downloading | `GET /api/downloads/{id}/stream` has the same login and owner checks as the file download, serves only video containers (415 otherwise), is `inline` with `nosniff`, and waits for the virus scan when `download.scan.enabled`. |
 | IRC log | `GET /api/servers/{id}/log` shows the last lines of IRC traffic (in memory, behind the same login). Passwords, service commands (`IDENTIFY`, `REGISTER`, ...), channel keys and `PASS`/`OPER`/`AUTHENTICATE` secrets are masked (`irclog::redact`, tested); the lines of other people in channels are shown as they came. |
+| Container image | The image listens on all addresses (needed for `-p`). Unless `web_auth` is configured or `XDCC_HUB_WEB_PASSWORD` is set, the entrypoint generates a login and prints it to the container log (`XDCC_WEB_AUTH=off` disables it). The process runs as uid 10001, not root; `/api/health` stays open for health checks. |
 | Stale files | The cleanup job deletes files in `download_dir` after `retention_secs` (default 1 hour). |
 
 ## Recommendations

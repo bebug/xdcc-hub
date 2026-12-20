@@ -1,7 +1,8 @@
 # docker compose up -d --build        (first start creates ./data/config.json from the default)
 #
-# Host networking is the default: mDNS (xdcc.local) and active DCC (the bot connects back to you) need it.
-# It works on Linux only. On Docker Desktop (Mac/Windows) see the bridge variant at the end.
+# This file is for running it at home and keeping everything in ./data (the plain image needs no compose:
+# `docker run -p 8741:8741 xdcc-hub` works as it is, see the README).
+# Host networking is used because mDNS (xdcc.local) needs it, and passive DCC needs reachable ports. Linux only.
 services:
   # Docker creates a missing ./data as root: give it to XDCC_UID:XDCC_GID before the hub starts
   init-data:
@@ -35,7 +36,7 @@ services:
       - ./data:/data
     stop_grace_period: 20s # the hub says QUIT to every IRC server before it exits
 
-# Bridge variant (no host networking; no mDNS, active DCC only with forwarded ports, so use passive DCC):
+# Bridge variant (no host networking, so no mDNS; passive DCC needs its ports published as well):
 #   - delete `network_mode: host`
-#   - add   ports: ["8741:8741"]   and   XDCC_BIND: "0.0.0.0:8741"
-#   - set web_auth in data/config.json
+#   - add   ports: ["8741:8741"]   and   XDCC_BIND: "0.0.0.0:8741"  (a login is generated and printed in the log;
+#     fix it with XDCC_HUB_WEB_PASSWORD or set web_auth in data/config.json)

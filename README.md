@@ -9,26 +9,44 @@ Backend: Rust (tokio, axum). Frontend: SvelteKit (static build, embedded into th
 
 ## Run with Docker (x86-64 Linux)
 
+**Just the image** (no compose, no files; it ships a working default config):
+
+```bash
+docker run -d --name xdcc-hub -p 8741:8741 xdcc-hub        # or your registry's name for it
+docker logs xdcc-hub                                       # prints the web login (user xdcc, a random password)
+```
+
+Open `http://<host>:8741`. The first start creates nicks (random, one per server) and registers them with NickServ; after
+`docker rm` the next container starts with new ones, and downloads are gone with it. To keep them add
+`-v xdcc-data:/data` (a named volume works for every user; a bind mount needs `--user $(id -u):$(id -g)` and a folder you own,
+otherwise the image falls back to a temporary directory and says so in the log). To edit the config: `docker cp xdcc-hub:/data/config.json .`,
+change it, `docker run ... -v $PWD/config.json:/data/config.json` (or copy it into the volume).
+
+- **Login:** on a network address the container generates a login and prints it. Choose your own with
+  `-e XDCC_HUB_WEB_PASSWORD=... [-e XDCC_HUB_WEB_USER=...]`, switch it off with `-e XDCC_WEB_AUTH=off`, or set `web_auth` in the config
+  (the file wins). Publish to this machine only with `-p 127.0.0.1:8741:8741`. Another port: `-p 9000:8741`.
+- **DCC:** the normal case (the bot sends, the hub connects out) needs nothing. For bots that only offer *passive* DCC the hub listens:
+  add `-p 49152-49199:49152-49199` and set `download.passive_ip` to your public address in the config.
+- **mDNS** (`xdcc.local`) cannot work inside the default Docker network; use the IP address (or `--network host` on Linux with
+  `XDCC_BIND=0.0.0.0:8741` and the `mdns` section of the config).
+- **ClamAV** (optional scan): run `clamd` yourself, listening on `127.0.0.1` only (it has no authentication), and point
+  `download.scan.clamd` at it.
+- The image runs as a normal user, contains the hub binary and the default config (`docker/config.default.json`, the same servers as
+  `config.json`), and never the `config.json` of your working copy (`.dockerignore`).
+
+**Build it yourself and keep everything in `./data`** (Compose, host networking):
+
 ```bash
 git clone https://github.com/bebug/xdcc-hub.git && cd xdcc-hub
 cp .env.example .env          # set XDCC_UID/XDCC_GID to your normal user (`id -u` / `id -g`; not 0)
 docker compose up -d --build  # builds the UI and the binary inside the image (a few minutes the first time)
-docker compose logs -f        # the first start creates ./data/config.json
+docker compose logs -f
 ```
 
-Everything that matters lives in `./data` (`config.json`, `accounts.json` with the generated nicks and NickServ
-passwords, `downloads/`): back it up, keep it private. A small init step gives `./data` to `XDCC_UID:XDCC_GID` on
-every start (Docker would otherwise create it as root), so the hub can write there and you can edit the config. Edit `data/config.json` and `docker compose restart`.
-
-- **Network:** the compose file uses host networking, because mDNS (`xdcc.local`) and active DCC need it (Linux only).
-  The default bind is `127.0.0.1:8741` (this machine; 8741 is an unusual port so it rarely clashes). For other devices set `XDCC_BIND=0.0.0.0:8741` in `.env` **and**
-  `web_auth` in `data/config.json`. Docker Desktop (Mac/Windows) has no host networking: see the bridge variant at the end
-  of `docker-compose.yml` (no mDNS, passive DCC only).
-- **Update:** `git pull && docker compose up -d --build`.
-- **ClamAV** (optional scan): run `clamd` yourself, listening on `127.0.0.1` only (it has no authentication), and point
-  `download.scan.clamd` at it.
-- The image runs as a normal user, contains only the hub binary and a default config (`docker/config.default.json`, the same
-  servers as `config.json`), and never the `config.json` of your working copy (`.dockerignore`).
+`./data` holds `config.json`, `accounts.json` (generated nicks and NickServ passwords: keep it private) and `downloads/`. A small
+init step gives it to `XDCC_UID:XDCC_GID` on every start (Docker creates a missing folder as root). The compose file binds
+`127.0.0.1:8741`; for other devices set `XDCC_BIND=0.0.0.0:8741` in `.env` (a login is generated and printed). Update:
+`git pull && docker compose up -d --build`. Without Docker Compose: `docker build -t xdcc-hub .` gives the same image.
 
 ## Build and run
 
