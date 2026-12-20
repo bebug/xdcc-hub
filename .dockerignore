@@ -1,0 +1,22 @@
+# keep the build context small and free of local state
+.git
+target
+downloads
+accounts.json
+.env
+PROJECT.md
+data
+# the web UI is built inside the image
+web/node_modules
+web/build
+web/.svelte-kit
+web/test-results
+web/playwright-report
+web/screens
+# the personal/local config must never be baked into an image (the image carries docker/config.default.json)
+config.json
+# test bed
+testenv/.ergo
+testenv/.logs
+testenv/.clamd
+testenv/.media

@@ -2,6 +2,7 @@
 /downloads
 .env
 accounts.json
+/data
 web/screens/
 
 # Local agent/working notes (personal, not for other developers)

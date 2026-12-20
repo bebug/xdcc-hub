@@ -2,6 +2,9 @@
 name = "xdcc-hub"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "Search several IRC networks for XDCC packs, download them from a web UI"
+repository = "https://github.com/bebug/xdcc-hub"
 
 [dependencies]
 anyhow = "1.0.105"

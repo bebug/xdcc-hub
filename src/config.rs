@@ -767,4 +767,26 @@ mod tests {
         assert_eq!(c2.servers[0].nick, s("a").nick);
         std::fs::remove_file(&path).ok();
     }
+
+    /// The Docker image starts from `docker/config.default.json`: it must load, and it must list the
+    /// same servers as the repo's `config.json` (so the two cannot drift apart unnoticed).
+    #[test]
+    fn docker_default_config_loads_and_matches_the_repo_config() {
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let docker = format!("{dir}/docker/config.default.json");
+        let c = Config::load(std::path::Path::new(&docker)).unwrap();
+        assert!(c.bind.is_none(), "the bind address comes from XDCC_BIND");
+        assert!(c.web_auth.is_none(), "no login is baked into an image");
+        let read = |p: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+        };
+        let a = read(&docker);
+        let b = read(&format!("{dir}/config.json"));
+        assert_eq!(
+            a["servers"], b["servers"],
+            "docker/config.default.json and config.json list different servers"
+        );
+        assert_eq!(a["search"], b["search"]);
+        assert_eq!(a["download"], b["download"]);
+    }
 }

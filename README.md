@@ -7,6 +7,28 @@ Backend: Rust (tokio, axum). Frontend: SvelteKit (static build, embedded into th
 
 > Use at your own risk: what you download is your own responsibility (copyright).
 
+## Run with Docker (x86-64 Linux)
+
+```bash
+git clone https://github.com/bebug/xdcc-hub.git && cd xdcc-hub
+cp .env.example .env          # set XDCC_UID/XDCC_GID to `id -u` / `id -g`
+docker compose up -d --build  # builds the UI and the binary inside the image (a few minutes the first time)
+docker compose logs -f        # the first start creates ./data/config.json
+```
+
+Everything that matters lives in `./data` (`config.json`, `accounts.json` with the generated nicks and NickServ
+passwords, `downloads/`): back it up, keep it private. Edit `data/config.json` and `docker compose restart`.
+
+- **Network:** the compose file uses host networking, because mDNS (`xdcc.local`) and active DCC need it (Linux only).
+  The default bind is `127.0.0.1:8080` (this machine). For other devices set `XDCC_BIND=0.0.0.0:8080` in `.env` **and**
+  `web_auth` in `data/config.json`. Docker Desktop (Mac/Windows) has no host networking: see the bridge variant at the end
+  of `docker-compose.yml` (no mDNS, passive DCC only).
+- **Update:** `git pull && docker compose up -d --build`.
+- **ClamAV** (optional scan): run `clamd` yourself, listening on `127.0.0.1` only (it has no authentication), and point
+  `download.scan.clamd` at it.
+- The image runs as a normal user, contains only the hub binary and a default config (`docker/config.default.json`, the same
+  servers as `config.json`), and never the `config.json` of your working copy (`.dockerignore`).
+
 ## Build and run
 
 ```bash
@@ -193,3 +215,7 @@ cd web && npx playwright test                 # end-to-end in the browser (see w
 
 The local test bed (Ergo IRC server plus fake XDCC bots) is part of the repo in [`testenv/`](testenv/README.md):
 run `testenv/setup.sh` once (downloads Ergo), then `testenv/start-testbed.sh`. Nothing is tested against real networks.
+
+## License
+
+[MIT](LICENSE). Use at your own risk, see the note at the top.

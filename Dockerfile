@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1
+
+# ---- 1) web UI (SvelteKit, static) ------------------------------------------------------------
+FROM node:22-bookworm-slim AS web
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npx vite build
+
+# ---- 2) the hub (Rust); the UI is embedded into the binary -------------------------------------
+FROM rust:1-bookworm AS build
+WORKDIR /src
+# dependencies first: this layer is cached until Cargo.toml/Cargo.lock change
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --locked \
+    && rm -rf src target/release/xdcc-hub target/release/deps/xdcc_hub-* target/release/.fingerprint/xdcc-hub-*
+COPY src ./src
+COPY --from=web /src/web/build ./web/build
+# touch: COPY keeps old file times, cargo must not mistake the dummy build for the real one
+RUN touch src/main.rs && cargo build --release --locked
+
+# ---- 3) runtime ---------------------------------------------------------------------------------
+FROM debian:bookworm-slim
+# the hub is a single binary; the health check uses bash's /dev/tcp (no curl needed)
+RUN groupadd -g 10001 xdcc && useradd -u 10001 -g 10001 -M -d /data -s /usr/sbin/nologin xdcc \
+    && mkdir -p /app /data && chown xdcc:xdcc /data
+COPY --from=build /src/target/release/xdcc-hub /app/xdcc-hub
+COPY docker/config.default.json /app/config.default.json
+COPY docker/entrypoint.sh /app/entrypoint.sh
+RUN chmod 0755 /app/entrypoint.sh /app/xdcc-hub
+
+# config.json, accounts.json (generated nicks and NickServ passwords!) and downloads/ live here
+WORKDIR /data
+VOLUME ["/data"]
+USER 10001:10001
+ENV XDCC_BIND=127.0.0.1:8080
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD ["/bin/bash", "-c", "p=${XDCC_BIND##*:}; exec 3<>/dev/tcp/127.0.0.1/${p:-8080}"]
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/app/entrypoint.sh"]
