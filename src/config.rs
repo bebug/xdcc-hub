@@ -199,7 +199,11 @@ pub struct Server {
     /// Extra trusted CA or server certificate (PEM file) for private networks.
     #[serde(default)]
     pub tls_ca_file: Option<String>,
+    /// Fixed nick. Absent, empty or `"auto"`: a random nick (`xh` + 6 characters) is generated on first
+    /// start and kept in `accounts.json`, one per server. That keeps a shared config free of names.
+    #[serde(default)]
     pub nick: String,
+    /// Fallbacks for 433/432/436/437. With an automatic nick and no list: `<nick>_` and `<nick>__`.
     #[serde(default)]
     pub alt_nicks: Vec<String>,
     #[serde(default)]
@@ -389,8 +393,8 @@ impl Config {
             if !ids.insert(&s.id) {
                 return bad(format!("duplicate server id '{}'", s.id));
             }
-            if s.host.is_empty() || s.port == 0 || s.nick.is_empty() {
-                return bad(format!("server '{}': host/port/nick required", s.id));
+            if s.host.is_empty() || s.port == 0 {
+                return bad(format!("server '{}': host/port required", s.id));
             }
             if s.channels.is_empty() {
                 return bad(format!("server '{}': no channels", s.id));
@@ -449,6 +453,26 @@ impl Config {
                     if !re.capture_names().flatten().any(|n| n == g) {
                         return bad(format!("{}/{}: regex lacks group '{g}'", s.id, ch.name));
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Config {
+    /// Fill in the nicks of servers that have no fixed one (see [`Server::nick`]).
+    pub fn resolve_nicks(
+        &mut self,
+        store: &mut crate::accounts::AccountStore,
+    ) -> anyhow::Result<()> {
+        for s in &mut self.servers {
+            let auto = crate::accounts::is_auto_nick(&s.nick);
+            s.nick = store.resolve_nick(&s.id, &s.nick)?;
+            if auto {
+                tracing::info!(server = %s.id, nick = %s.nick, "nick generated (kept in accounts.json)");
+                if s.alt_nicks.is_empty() {
+                    s.alt_nicks = vec![format!("{}_", s.nick), format!("{}__", s.nick)];
                 }
             }
         }
@@ -698,5 +722,49 @@ mod tests {
             "the test bots offer DCC on 127.0.0.1"
         );
         assert_eq!(c.servers[0].channels.len(), 11);
+    }
+
+    #[test]
+    fn servers_without_a_nick_get_a_generated_one_with_fallbacks() {
+        let cfg = |servers: &str| {
+            Config::parse(&format!(
+                r##"{{"download_dir":"d","servers":[{servers}]}}"##
+            ))
+            .unwrap()
+        };
+        let chan = r##""channels":[{"name":"#a","join_only":true}]"##;
+        let mut c = cfg(&format!(
+            r##"{{"id":"a","host":"h","port":1,{chan}}},
+               {{"id":"b","host":"h","port":1,"nick":"auto",{chan}}},
+               {{"id":"c","host":"h","port":1,"nick":"mine","alt_nicks":["mine2"],{chan}}},
+               {{"id":"d","host":"h","port":1,"alt_nicks":["x1"],{chan}}}"##
+        ));
+        let path = std::env::temp_dir().join(format!("xh-cfgnick-{}.json", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let mut store = crate::accounts::AccountStore::open(&path).unwrap();
+        c.resolve_nicks(&mut store).unwrap();
+        let s = |id: &str| c.servers.iter().find(|s| s.id == id).unwrap();
+        assert!(
+            s("a").nick.starts_with("xh") && s("a").nick.len() == 8,
+            "{}",
+            s("a").nick
+        );
+        assert_ne!(s("a").nick, s("b").nick, "every server gets its own nick");
+        assert_eq!(
+            s("a").alt_nicks,
+            [format!("{}_", s("a").nick), format!("{}__", s("a").nick)]
+        );
+        assert_eq!(
+            (s("c").nick.as_str(), s("c").alt_nicks.as_slice()),
+            ("mine", ["mine2".to_string()].as_slice())
+        );
+        assert_eq!(s("d").alt_nicks, ["x1"], "own fallbacks are kept");
+        assert!(s("d").nick.starts_with("xh"));
+        // a second start (same accounts.json) yields the same nicks
+        let mut c2 = cfg(&format!(r##"{{"id":"a","host":"h","port":1,{chan}}}"##));
+        c2.resolve_nicks(&mut crate::accounts::AccountStore::open(&path).unwrap())
+            .unwrap();
+        assert_eq!(c2.servers[0].nick, s("a").nick);
+        std::fs::remove_file(&path).ok();
     }
 }

@@ -21,6 +21,9 @@ pub struct Account {
 struct File {
     #[serde(default)]
     servers: BTreeMap<String, Account>,
+    /// Generated nicks of servers whose config has no fixed `nick` (see [`AccountStore::resolve_nick`]).
+    #[serde(default)]
+    nicks: BTreeMap<String, String>,
 }
 
 pub struct AccountStore {
@@ -37,7 +40,45 @@ pub fn generate_password(len: usize) -> String {
         .collect()
 }
 
+/// Prefix of generated nicks (short: old networks allow 9 characters, and `_`/`__` are appended).
+const NICK_PREFIX: &str = "xh";
+const NICK_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+
+/// `nick` in the config that asks for a generated nick (also: absent or empty).
+pub fn is_auto_nick(nick: &str) -> bool {
+    let n = nick.trim();
+    n.is_empty() || n.eq_ignore_ascii_case("auto")
+}
+
+/// `xh` + 6 random characters, e.g. `xh4k9d2q` (8 characters).
+pub fn generate_nick() -> String {
+    let tail: String = (0..6)
+        .map(|_| NICK_CHARS[rand::random_range(0..NICK_CHARS.len())] as char)
+        .collect();
+    format!("{NICK_PREFIX}{tail}")
+}
+
 impl AccountStore {
+    /// The nick to use on `server_id`. A fixed nick from the config wins. Otherwise (`auto`): the
+    /// account that is already registered here (so an installation that registered `mynick` keeps it),
+    /// else the nick generated earlier, else a new random one that is saved for the next start. A
+    /// public config file can therefore carry no nicks at all, and every installation gets its own.
+    pub fn resolve_nick(&mut self, server_id: &str, configured: &str) -> Result<String> {
+        if !is_auto_nick(configured) {
+            return Ok(configured.trim().to_string());
+        }
+        if let Some(a) = self.data.servers.get(server_id) {
+            return Ok(a.account.clone());
+        }
+        if let Some(n) = self.data.nicks.get(server_id) {
+            return Ok(n.clone());
+        }
+        let n = generate_nick();
+        self.data.nicks.insert(server_id.to_string(), n.clone());
+        self.save()?;
+        Ok(n)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let data = match std::fs::read_to_string(&path) {
@@ -129,6 +170,47 @@ mod tests {
         assert_eq!(b.account, "hubnick");
         assert_eq!(b.password, a.password);
         assert!(b.registered);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn generated_nicks_are_valid_stable_per_server_and_different_per_install() {
+        let n = generate_nick();
+        assert_eq!(n.len(), 8);
+        assert!(
+            n.starts_with("xh")
+                && n.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        );
+        assert_ne!(generate_nick(), generate_nick());
+        for a in ["", " ", "auto", "AUTO"] {
+            assert!(is_auto_nick(a), "{a:?}");
+        }
+        assert!(!is_auto_nick("mynick"));
+
+        let path = tmp("nick");
+        std::fs::remove_file(&path).ok();
+        let mut s = AccountStore::open(&path).unwrap();
+        // a fixed nick is used as it is and nothing is stored
+        assert_eq!(s.resolve_nick("a", "fixed").unwrap(), "fixed");
+        let x = s.resolve_nick("a", "auto").unwrap();
+        let y = s.resolve_nick("b", "").unwrap();
+        assert_ne!(
+            x, y,
+            "one nick per server (a ban on one network does not follow to the next)"
+        );
+        assert_eq!(
+            s.resolve_nick("a", "auto").unwrap(),
+            x,
+            "stable within a run"
+        );
+        // ... and across restarts
+        let mut s2 = AccountStore::open(&path).unwrap();
+        assert_eq!(s2.resolve_nick("a", "auto").unwrap(), x);
+        assert_eq!(s2.resolve_nick("b", "auto").unwrap(), y);
+        // an account registered earlier keeps its nick (installations from before `auto`)
+        s2.create("c", "oldnick").unwrap();
+        assert_eq!(s2.resolve_nick("c", "auto").unwrap(), "oldnick");
         std::fs::remove_file(&path).ok();
     }
 

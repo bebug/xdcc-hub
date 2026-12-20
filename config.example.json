@@ -36,12 +36,11 @@
       "host": "irc.example.net",
       "port": 6697,
       "tls": true,
-      "nick": "myNick",
       "auth": {
         "method": "nickserv",
         "auto_register": true,
         "register_command": "PRIVMSG NickServ :REGISTER {password} {email}",
-        "email": "hubtester@example.invalid",
+        "email": "{account}@example.invalid",
         "identify_command": "PRIVMSG NickServ :IDENTIFY {account} {password}",
         "wait_for_identify_ms": 5000
       },

@@ -57,17 +57,24 @@ pub fn register_message(auth: &Auth, account: &str, password: &str) -> Result<Op
     if auth.method != "nickserv" || !auth.auto_register {
         return Ok(None);
     }
+    // defaults fit most networks (Anope, Atheme variants, `REGISTER <password> <email>`)
     let tpl = auth
         .register_command
         .as_deref()
-        .context("auto_register needs register_command")?;
-    let email = auth.email.as_deref().context("auto_register needs email")?;
+        .unwrap_or("PRIVMSG NickServ :REGISTER {password} {email}");
+    // a made-up address per account (`.invalid` never exists), so a shared config needs no address
+    let email = auth
+        .email
+        .as_deref()
+        .unwrap_or("{account}@example.invalid")
+        .replace("{account}", account)
+        .replace("{nick}", account);
     render(
         tpl,
         &[
             ("account", account),
             ("password", password),
-            ("email", email),
+            ("email", &email),
         ],
     )
     .map(Some)
@@ -362,8 +369,27 @@ mod tests {
         };
         let m = register_message(&a, "me", "pw").unwrap().unwrap();
         assert_eq!(m.params[1], "REGISTER pw a@b.invalid");
+        // no address in the config: a made-up one per account; {account} / {nick} also work in it
         let a = Auth { email: None, ..a };
-        assert!(register_message(&a, "me", "pw").is_err());
+        let m = register_message(&a, "me", "pw").unwrap().unwrap();
+        assert_eq!(m.params[1], "REGISTER pw me@example.invalid");
+        let a = Auth {
+            email: Some("hub+{nick}@x.invalid".into()),
+            ..a
+        };
+        let m = register_message(&a, "xh4k9d2q", "pw").unwrap().unwrap();
+        assert_eq!(m.params[1], "REGISTER pw hub+xh4k9d2q@x.invalid");
+        // no register_command either: the common `REGISTER <password> <email>`
+        let a = Auth {
+            register_command: None,
+            email: None,
+            ..a
+        };
+        let m = register_message(&a, "me", "pw").unwrap().unwrap();
+        assert_eq!(
+            (m.params[0].as_str(), m.params[1].as_str()),
+            ("NickServ", "REGISTER pw me@example.invalid")
+        );
     }
 
     #[test]

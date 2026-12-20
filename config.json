@@ -1,0 +1,124 @@
+{
+  "download_dir": "downloads",
+  "search": {
+    "first_wait_ms": 15000,
+    "idle_ms": 6000,
+    "max_ms": 45000
+  },
+  "download": {
+    "offer_wait_ms": 1800000,
+    "retention_secs": 3600
+  },
+  "servers": [
+    {
+      "id": "rizon",
+      "host": "irc.rizon.net",
+      "port": 6697,
+      "tls": true,
+      "channels": [
+        {
+          "name": "#elite-chat",
+          "search": {
+            "reply": "notice",
+            "command": "!search {query}"
+          },
+          "result_pattern": "(?i)^(?P<name>(?:[^\\[\\s]|\\[\\S).*?)\\s+\\(Command:\\s*/msg\\s+(?P<bot>\\S+)\\s+xdcc send\\s+#(?P<pack>\\d+)\\s*\\)\\s*Gets:\\s*\\d+\\s+Size:\\s*(?P<size>\\S+)"
+        },
+        {
+          "name": "#ELITEWAREZ",
+          "join_only": true
+        }
+      ]
+    },
+    {
+      "id": "abandoned",
+      "host": "irc.abandoned-irc.net",
+      "port": 6697,
+      "tls": true,
+      "tls_verify": false,
+      "channels": [
+        {
+          "name": "#zw-chat",
+          "search": {
+            "reply": "notice",
+            "command": "!search {query}"
+          },
+          "result_pattern": "(?i)^\\d+x\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+?)\\s+-\\(\\s*Command:\\s*/msg\\s+(?P<bot>\\S+)\\s+xdcc send\\s+#(?P<pack>\\d+)\\s*\\)"
+        },
+        {
+          "name": "#zombie-warez",
+          "join_only": true
+        }
+      ],
+      "auth": {
+        "method": "nickserv",
+        "auto_register": true
+      },
+      "join_delay_ms": 3000
+    },
+    {
+      "id": "abjects",
+      "host": "irc.abjects.net",
+      "port": 6697,
+      "tls": true,
+      "tls_verify": false,
+      "auth": {
+        "method": "nickserv",
+        "auto_register": true,
+        "identify_command": "PRIVMSG NickServ :IDENTIFY {password}"
+      },
+      "join_delay_ms": 3000,
+      "channels": [
+        {
+          "name": "#beast-chat",
+          "search": {
+            "reply": "notice",
+            "command": "!s {query}"
+          },
+          "result_pattern": "(?i)^\\((?P<size>[^)]+)\\)\\s+(?P<name>.+?)\\s+\\(\\d+x\\)\\s+/msg\\s+(?P<bot>\\S+)\\s+xdcc send\\s+#(?P<pack>\\d+)"
+        },
+        {
+          "name": "#beast-xdcc",
+          "join_only": true
+        },
+        {
+          "name": "#mg-chat",
+          "search": {
+            "reply": "notice",
+            "command": "!s {query}"
+          },
+          "result_pattern": "(?i)^\\d+\\)\\s+\\d+x\\s+\\|\\s+(?P<size>\\S+)\\s+\\|\\s+(?P<name>.+?)\\s+\\|\\s+/msg\\s+(?P<bot>\\S+)\\s+xdcc send\\s+#?(?P<pack>\\d+)\\s+\\|"
+        },
+        {
+          "name": "#moviegods",
+          "join_only": true
+        }
+      ]
+    },
+    {
+      "id": "scenep2p",
+      "host": "irc.scenep2p.net",
+      "port": 6697,
+      "tls": true,
+      "auth": {
+        "method": "nickserv",
+        "auto_register": true
+      },
+      "join_delay_ms": 3000,
+      "channels": [
+        {
+          "name": "#The.Lounge",
+          "search": {
+            "reply": "notice",
+            "command": "!search {query}"
+          },
+          "result_pattern": "(?i)^\\(\\s*\\d+x\\s+\\[(?P<size>[^\\]]+)\\]\\s+(?P<name>.+?)\\s+\\)\\s+\\(\\s*/msg\\s+(?P<bot>\\S+)\\s+xdcc send\\s+#(?P<pack>\\d+)\\s*\\)"
+        },
+        {
+          "name": "#THE.SOURCE",
+          "join_only": true
+        }
+      ]
+    }
+  ]
+}

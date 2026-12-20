@@ -95,7 +95,14 @@ and the mDNS name is withdrawn. A second signal exits immediately.
 
 `config.example.json` shows all fields. The important ones:
 
-- `servers[]`: host, port, nick, `auth` (NickServ with `auto_register` creates a throw-away account
+- **Nicks are generated.** Leave `nick` out (or `"auto"`): on the first start every server gets its own random
+  nick (`xh` + 6 characters, e.g. `xh4k9d2q`), kept in `accounts.json` together with the NickServ account, and
+  `<nick>_` / `<nick>__` as fallbacks. A config without names can be shared or committed (the repo's `config.json`
+  is such a file); nobody gets banned for somebody else's nick. An account that is already registered keeps its
+  nick. A fixed `nick` (and `alt_nicks`) in the config still wins. With `auto_register`, `register_command` and `email`
+  are optional too: defaults are `PRIVMSG NickServ :REGISTER {password} {email}` and `{account}@example.invalid`
+  (`{account}`/`{nick}` work in a configured `email`).
+- `servers[]`: host, port, nick (optional, see above), `auth` (NickServ with `auto_register` creates a throw-away account
   when needed; the credentials end up in `accounts.json`, chmod 600, never in the repo) and
   `channels[]` with `search.command` (optional, default `!s {query}`; `{query}` is replaced), `search.reply`
   (`channel` | `notice` | `private`) and `result_pattern` (a regex with the groups `pack`, `size`, `name` and optionally `bot`: the nick to request the pack from, for

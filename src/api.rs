@@ -169,7 +169,11 @@ fn open_accounts() -> AccountStore {
 
 impl AppState {
     pub fn new(cfg: Config) -> Self {
-        let accounts = Arc::new(Mutex::new(open_accounts()));
+        let mut cfg = cfg;
+        let mut store = open_accounts();
+        cfg.resolve_nicks(&mut store)
+            .unwrap_or_else(|e| panic!("cannot save the generated nicks: {e:#}"));
+        let accounts = Arc::new(Mutex::new(store));
         let hub = Hub::start(&cfg.servers, &accounts);
         let status_events = broadcast::channel(256).0;
         let offer_wait = Duration::from_millis(cfg.download.offer_wait_ms);
