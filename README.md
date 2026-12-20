@@ -55,6 +55,16 @@ Basic auth sends the password with every request in clear text: it keeps casual 
 home network, it does not protect against someone who can sniff the traffic (put TLS in front for that).
 Without `web_auth` and with a non-local `bind` the app logs a warning at start.
 
+### Manual download
+
+**Manual download** (folded, above the results) is for packs you already know: choose server and channel, pick or
+type the bot, enter the pack number (`123` or `#123`), **Download**. The bot list is live: the hub follows
+`NAMES`/`JOIN`/`PART`/`QUIT`/`NICK` per channel, so the nicks of the channel are offered (`GET /api/servers/{id}/users?channel=#x`),
+bots from your searches and downloads first, bot-like nicks next. The channel only feeds the list: the request
+goes to the bot on the chosen server. Not in the channel (banned, not joined yet)? Type the nick. The
+**Connections** list is folded on every screen size; its header shows the state as a dot and one line
+(`3 servers · 9/10 channels joined`).
+
 ### IRC log (finding out why a server refuses you)
 
 In the **Connections** list, **Log** next to a server (or a click on a channel name, which pre-fills the filter) opens

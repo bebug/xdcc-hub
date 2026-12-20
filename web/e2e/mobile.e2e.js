@@ -15,10 +15,10 @@ test('Phone: no sideways scrolling, collapsible connections, one card per result
   const toggle = page.getByRole('button', { name: /Connections/ });
   await expect(toggle).toBeVisible();
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-  await expect(page.getByText('#movies')).toBeHidden();
+  await expect(page.getByRole('button', { name: /^Chat log of #movies/ })).toBeHidden();
   await toggle.click();
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-  await expect(page.getByText('#movies').first()).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Chat log of #movies/ })).toBeVisible();
   await toggle.click();
 
   // search: input is at least 16 px (no iOS zoom) and finger sized

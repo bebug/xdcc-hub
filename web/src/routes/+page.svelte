@@ -4,7 +4,8 @@
   import { fly } from 'svelte/transition';
   import Player from '../lib/Player.svelte';
   import ServerLog from '../lib/ServerLog.svelte';
-  import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, isVideo, chipKey, chipCounts, filterSort, sample, etaSeconds, formatEta, formatBytes, statusClass, textFilter, parseSearchEvent, applySearchEvent, pickSearch, failureText, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel } from '../lib/format.js';
+  import ManualDownload from '../lib/ManualDownload.svelte';
+  import { pct, parseDownloadEvent, applyEvent, newestFirst, typeIcon, isVideo, chipKey, chipCounts, filterSort, sample, etaSeconds, formatEta, formatBytes, statusClass, textFilter, parseSearchEvent, applySearchEvent, pickSearch, failureText, parseStatusEvent, applyStatus, channelLevel, channelText, serverLevel, serverText, overallLevel, connSummary } from '../lib/format.js';
 
   let active = $state(new Set());
   let sort = $state('name');
@@ -33,7 +34,16 @@
   let downloads = $state({});
   let servers = $state({});
   const conn = $derived(overallLevel(servers));
-  let connOpen = $state(false); // phones: the server list is collapsed until tapped
+  let connOpen = $state(false); // the server/channel list is collapsed until opened (it rarely matters)
+  const connText = $derived(connSummary(servers));
+  // bots the user already met (search results, downloads): suggested first in the manual download form
+  const knownBots = $derived([
+    ...results.map((r) => ({ server: r.server, bot: r.bot })),
+    ...Object.values(downloads).map((d) => ({ server: d.server, bot: d.bot }))
+  ]);
+
+  // manual download: the same request as the Download button of a search result
+  const manual = (server, bot, pack) => download({ server, bot, pack });
 
   async function search(e) {
     e.preventDefault();
@@ -174,7 +184,7 @@
   </div>
   <section class="conn" class:open={connOpen} aria-label="Connections" data-level={conn}>
     <button type="button" class="conn-toggle" aria-expanded={connOpen} aria-controls="server-list" onclick={() => (connOpen = !connOpen)}>
-      <span class="dot {conn}" aria-hidden="true"></span> Connections
+      <span class="dot {conn}" aria-hidden="true"></span> Connections{#if connText}<span class="sum">{connText}</span>{/if}
       <span class="chev" aria-hidden="true">{connOpen ? '▴' : '▾'}</span>
     </button>
     {#if !Object.keys(servers).length}
@@ -203,6 +213,8 @@
 
 <main>
   {#if error}<p class="err" role="alert">{error}</p>{/if}
+
+  <ManualDownload {servers} known={knownBots} {hdr} ondownload={manual} />
 
   {#if current}
     <p class="progress" role="status" aria-live="polite">
@@ -279,6 +291,7 @@
           <span class="dl-title">#{d.id} {d.bot} pack {d.pack}</span>
           <span class="status">{d.status}</span>
         </div>
+        {#if d.name}<div class="dl-file" title={d.name}>{d.name}</div>{/if}
         <progress max="100" value={pct(d)} aria-label={`Progress of download ${d.id}`}></progress>
         <div class="dl-meta">
           <span>{pct(d)}%</span>
@@ -344,6 +357,7 @@
   .filter input { min-width: 12rem; }
   tr.risky td { background: color-mix(in srgb, var(--err) 10%, transparent); }
   .play { white-space: nowrap; }
+  .dl-file { font-family: var(--mono); font-size: 0.8rem; color: var(--muted); overflow-wrap: anywhere; margin: 0.15rem 0; }
   .logbtn { font-size: 0.75rem; padding: 0.1rem 0.5rem; margin-left: 0.25rem; }
   .chanbtn { all: unset; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
   .chanbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -403,7 +417,11 @@
   .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); animation: pulse 1.2s ease-in-out infinite; } .dot.err { background: var(--err); }
   @keyframes pulse { 50% { opacity: 0.35; } }
   @media (prefers-reduced-motion: reduce) { .dot.warn { animation: none; } }
-  .conn-toggle { display: none; } /* desktop: the list is always shown */
+  .conn-toggle { display: flex; align-items: center; gap: 0.5rem; width: 100%; text-align: left; font-size: 0.85rem; background: none; border: 0; color: var(--muted); padding: 0.2rem 0; cursor: pointer; }
+  .conn-toggle .chev { margin-left: auto; color: var(--muted); }
+  .conn-toggle .sum { color: var(--muted); font-size: 0.8rem; }
+  .conn:not(.open) .servers, .conn:not(.open) .muted { display: none; }
+  .conn .servers { margin-top: 0.4rem; }
   /* ---- phones ---- */
   @media (max-width: 640px) {
     .top { position: static; }
@@ -411,9 +429,7 @@
     h1 { flex: 1; font-size: 1.05rem; }
     form { order: 3; flex: 1 1 100%; }
     .conn { padding: 0 0.75rem 0.6rem; }
-    .conn-toggle { display: flex; align-items: center; gap: 0.5rem; width: 100%; text-align: left; font-size: 0.9rem; }
-    .conn-toggle .chev { margin-left: auto; color: var(--muted); }
-    .conn:not(.open) .servers, .conn:not(.open) .muted { display: none; }
+    .conn-toggle { font-size: 0.9rem; }
     .servers { margin-top: 0.5rem; flex-direction: column; }
     .why { max-width: none; white-space: normal; }
     main { padding: 0 0.75rem; margin: 0.75rem auto; padding-bottom: env(safe-area-inset-bottom); }

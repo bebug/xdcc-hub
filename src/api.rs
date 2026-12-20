@@ -665,6 +665,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/downloads/{id}/cancel", post(cancel_download))
         .route("/api/status", get(list_status))
         .route("/api/servers/{id}/log", get(server_log))
+        .route("/api/servers/{id}/users", get(server_users))
         .route("/api/events", get(events))
         .with_state(state)
 }
@@ -696,6 +697,34 @@ async fn server_log(
     Ok(Json(LogReply {
         capacity: crate::irclog::CAP,
         lines: h.log().since(p.after.unwrap_or(0)),
+    }))
+}
+
+#[derive(Deserialize)]
+struct UsersParams {
+    channel: String,
+}
+
+#[derive(Serialize)]
+struct UsersReply {
+    channel: String,
+    /// We are in the channel (otherwise the list is empty).
+    joined: bool,
+    users: Vec<crate::members::Member>,
+}
+
+/// Nicks in one channel of a server (for the manual download form: pick the bot).
+async fn server_users(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Query(p): Query<UsersParams>,
+) -> Result<Json<UsersReply>, StatusCode> {
+    let h = st.hub.get(&id).ok_or(StatusCode::NOT_FOUND)?;
+    let (joined, users) = h.channel_members(&p.channel);
+    Ok(Json(UsersReply {
+        channel: p.channel,
+        joined,
+        users,
     }))
 }
 
@@ -1653,6 +1682,74 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|l| l["seq"].as_u64().unwrap() > last)
+        );
+    }
+
+    #[tokio::test]
+    async fn users_endpoint_lists_the_nicks_of_a_joined_channel() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r).lines();
+            while let Ok(Some(line)) = r.next_line().await {
+                if line.starts_with("NICK") {
+                    w.write_all(b":s 001 n :hi\r\n").await.unwrap();
+                } else if line.starts_with("JOIN") {
+                    w.write_all(b":n!u@h JOIN :#a\r\n:s 353 n = #a :n @Op +Bot|One Plain\r\n:s 366 n #a :End\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let mut cfg = empty_state().cfg.as_ref().clone();
+        cfg.servers = vec![crate::supervisor::tests::server_json(port, "n", &["#a"])];
+        let st = AppState::new(cfg);
+        let mut v = serde_json::Value::Null;
+        for _ in 0..50 {
+            let (s, body) = get_req(router(st.clone()), "/api/servers/t/users?channel=%23A").await;
+            assert_eq!(s, StatusCode::OK);
+            v = serde_json::from_str(&body).unwrap();
+            if v["joined"] == true && v["users"].as_array().unwrap().len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(v["joined"], true, "{v}");
+        let users: Vec<(String, String)> = v["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| {
+                (
+                    u["nick"].as_str().unwrap().into(),
+                    u["prefix"].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            users,
+            [("Bot|One", "+"), ("n", ""), ("Op", "@"), ("Plain", "")]
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+        );
+        // a channel we are not in, an unknown server, a missing parameter
+        let (_, body) = get_req(router(st.clone()), "/api/servers/t/users?channel=%23zzz").await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (v["joined"].clone(), v["users"].as_array().unwrap().len()),
+            (false.into(), 0)
+        );
+        assert_eq!(
+            get_req(router(st.clone()), "/api/servers/nope/users?channel=%23a")
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get_req(router(st), "/api/servers/t/users").await.0,
+            StatusCode::BAD_REQUEST
         );
     }
 

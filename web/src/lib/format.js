@@ -240,3 +240,48 @@ export function logTime(ts) {
   const p = (n) => String(n).padStart(2, '0');
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
+
+/** Pack number from what a person types: `123`, `#123`, ` # 123 `. Null when it is not a pack number. */
+export function parsePack(text) {
+  const m = /^\s*#?\s*(\d{1,9})\s*$/.exec(String(text ?? ''));
+  if (!m) return null;
+  const n = Number(m[1]);
+  return n > 0 && n <= 4294967295 ? n : null;
+}
+
+const BOTLIKE = /bot|xdcc|serv|pack|search|\||\[|^ts-/i;
+
+/** Bot candidates for the manual download form, best first: bots seen in searches/downloads (`known`),
+ *  nicks that look like bots, then everybody else. Each entry: `{ nick, label }`. */
+export function rankBots(users, known = []) {
+  const k = new Set(known.map((n) => n.toLowerCase()));
+  const seen = new Set();
+  const out = [];
+  const add = (nick, rank, label) => {
+    const key = nick.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ nick, rank, label });
+  };
+  for (const n of known) add(n, 0, 'from your searches');
+  for (const u of users) {
+    const nick = typeof u === 'string' ? u : u.nick;
+    const pre = typeof u === 'string' ? '' : u.prefix;
+    if (k.has(nick.toLowerCase())) continue;
+    if (BOTLIKE.test(nick)) add(nick, 1, pre ? `bot? ${pre}` : 'bot?');
+    else add(nick, 2, pre || '');
+  }
+  return out
+    .map((o, i) => ({ ...o, i }))
+    .sort((a, b) => a.rank - b.rank || a.i - b.i)
+    .map(({ nick, label }) => ({ nick, label }));
+}
+
+/** One line for the collapsed connection list: `3 servers · 9/10 channels joined`. */
+export function connSummary(store) {
+  const all = Object.values(store);
+  if (!all.length) return '';
+  const chans = all.flatMap((s) => s.channels ?? []);
+  const joined = chans.filter((c) => c.state === 'joined').length;
+  return `${all.length} server${all.length === 1 ? '' : 's'} · ${joined}/${chans.length} channels joined`;
+}

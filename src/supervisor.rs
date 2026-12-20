@@ -46,6 +46,7 @@ pub struct ServerHandle {
     events: broadcast::Sender<Message>,
     status: watch::Receiver<ServerStatus>,
     log: Arc<crate::irclog::IrcLog>,
+    members: Arc<Mutex<crate::members::Members>>,
     search_lock: Arc<tokio::sync::Mutex<()>>,
     /// When the last search command went out (for `search.min_gap_ms`).
     last_search: Arc<Mutex<Option<std::time::Instant>>>,
@@ -73,6 +74,12 @@ impl ServerHandle {
     /// The raw IRC traffic of this server (last lines, secrets masked).
     pub fn log(&self) -> &Arc<crate::irclog::IrcLog> {
         &self.log
+    }
+
+    /// Whether we are in `channel`, and its nicks (empty when we are not in it).
+    pub fn channel_members(&self, channel: &str) -> (bool, Vec<crate::members::Member>) {
+        let m = self.members.lock().unwrap();
+        (m.is_in(channel), m.list(channel))
     }
 
     pub fn status(&self) -> ServerStatus {
@@ -172,6 +179,7 @@ pub fn spawn(server: Server, accounts: Arc<Mutex<AccountStore>>) -> ServerHandle
     ));
     let id = server.id.clone();
     let log = crate::irclog::IrcLog::new(&server.id);
+    let members: Arc<Mutex<crate::members::Members>> = Arc::default();
     let task = tokio::spawn(run(
         server,
         accounts,
@@ -179,6 +187,7 @@ pub fn spawn(server: Server, accounts: Arc<Mutex<AccountStore>>) -> ServerHandle
         events.clone(),
         status_tx,
         Arc::clone(&log),
+        Arc::clone(&members),
     ));
     ServerHandle {
         id,
@@ -186,6 +195,7 @@ pub fn spawn(server: Server, accounts: Arc<Mutex<AccountStore>>) -> ServerHandle
         events,
         status: status_rx,
         log,
+        members,
         search_lock: Arc::default(),
         last_search: Arc::default(),
         bot_locks: Arc::default(),
@@ -229,6 +239,12 @@ impl Hub {
     }
 }
 
+/// What the connection task records about its server for the UI: raw traffic and channel members.
+struct Tap {
+    log: Arc<crate::irclog::IrcLog>,
+    members: Arc<Mutex<crate::members::Members>>,
+}
+
 /// A connection that lasted this long counts as healthy: the reconnect delay starts over.
 const STABLE_AFTER: Duration = Duration::from_secs(30);
 
@@ -239,8 +255,13 @@ async fn run(
     events: broadcast::Sender<Message>,
     status: watch::Sender<ServerStatus>,
     log: Arc<crate::irclog::IrcLog>,
+    members: Arc<Mutex<crate::members::Members>>,
 ) {
     let spec = server.to_spec();
+    let tap = Tap {
+        log: Arc::clone(&log),
+        members,
+    };
     let mut backoff = Backoff::new(spec.backoff_base, spec.backoff_max);
     loop {
         status.send_modify(|s| s.begin_connect());
@@ -252,7 +273,7 @@ async fn run(
             &mut cmd_rx,
             &events,
             &status,
-            &log,
+            &tap,
         )
         .await;
         // only a connection that stayed up resets the backoff: a server that drops us right after
@@ -282,8 +303,10 @@ async fn session(
     cmd_rx: &mut mpsc::Receiver<Message>,
     events: &broadcast::Sender<Message>,
     status: &watch::Sender<ServerStatus>,
-    log: &Arc<crate::irclog::IrcLog>,
+    tap: &Tap,
 ) -> Result<()> {
+    let (log, members) = (&tap.log, &tap.members);
+    members.lock().unwrap().clear();
     let ep = Endpoint {
         addr: spec.addr.clone(),
         host: spec.host.clone(),
@@ -306,6 +329,7 @@ async fn session(
                 m = c.next_message() => {
                     let Some(m) = m? else { return Ok(()) };
                     status.send_if_modified(|s| s.apply(&me, &m));
+                    members.lock().unwrap().apply(&me, &m);
                     let _ = events.send(m);
                 }
             }
@@ -328,6 +352,7 @@ async fn session(
             m = c.next_message() => {
                 let Some(m) = m? else { return Ok(()) };
                 status.send_if_modified(|s| s.apply(&me, &m));
+                    members.lock().unwrap().apply(&me, &m);
                 let _ = events.send(m); // no subscribers is fine
             }
             cmd = cmd_rx.recv() => {

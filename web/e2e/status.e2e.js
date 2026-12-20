@@ -3,6 +3,7 @@ import { test, expect } from '@playwright/test';
 test('Connection status: channels joined, unreachable server with error', async ({ page }) => {
   await page.goto('/');
   const conn = page.getByRole('region', { name: 'Connections' });
+  await conn.getByRole('button', { name: /Connections/ }).click(); // folded by default
 
   // nested lists: the server <li> contains the channel <li>; channel = innermost element (.last())
   const local = conn.getByRole('listitem').filter({ hasText: 'local' }).first();

@@ -29,7 +29,7 @@ describe('store', () => {
   });
 });
 
-import { filterLog, logTime, isVideo, parseSize, fileExt, typeIcon, chipCounts, filterSort } from './format.js';
+import { parsePack, rankBots, connSummary, filterLog, logTime, isVideo, parseSize, fileExt, typeIcon, chipCounts, filterSort } from './format.js';
 
 describe('result helpers', () => {
   const hits = [
@@ -227,5 +227,27 @@ describe('IRC log helpers', () => {
   });
   it('formats the time as HH:MM:SS', () => {
     expect(logTime(new Date(2026, 11, 19, 7, 5, 9).getTime())).toBe('07:05:09');
+  });
+});
+
+describe('manual download helpers', () => {
+  it('reads a pack number the way people type it', () => {
+    for (const [i, n] of [['123', 123], ['#123', 123], [' # 7 ', 7], ['0042', 42]]) expect(parsePack(i), i).toBe(n);
+    for (const bad of ['', ' ', '#', 'abc', '12a', '1 2', '-5', '0', '#0', '1.5', '99999999999', null, undefined]) expect(parsePack(bad), String(bad)).toBeNull();
+  });
+  it('puts bots from searches first, bot-like nicks next, everybody else last, without duplicates', () => {
+    const users = [{ nick: 'alice', prefix: '' }, { nick: 'Zombie-Bot', prefix: '+' }, { nick: 'Known', prefix: '' }, { nick: '[PhQ]-ReQuests', prefix: '' }, { nick: 'bob', prefix: '@' }];
+    const r = rankBots(users, ['known', 'Elsewhere']);
+    expect(r.map((x) => x.nick)).toEqual(['known', 'Elsewhere', 'Zombie-Bot', '[PhQ]-ReQuests', 'alice', 'bob']);
+    expect(r[0].label).toBe('from your searches');
+    expect(r.find((x) => x.nick === 'bob').label).toBe('@');
+    expect(rankBots([], [])).toEqual([]);
+    expect(rankBots(['x', 'y'], []).map((x) => x.nick)).toEqual(['x', 'y']);
+  });
+  it('summarizes the connections in one line', () => {
+    expect(connSummary({})).toBe('');
+    const s = { a: { channels: [{ state: 'joined' }, { state: 'failed' }] }, b: { channels: [{ state: 'joined' }] } };
+    expect(connSummary(s)).toBe('2 servers · 2/3 channels joined');
+    expect(connSummary({ a: { channels: [] } })).toBe('1 server · 0/0 channels joined');
   });
 });

@@ -13,6 +13,7 @@ mod irc;
 mod irclog;
 mod livesearch;
 mod mdns;
+mod members;
 mod risk;
 mod scan;
 mod search;
