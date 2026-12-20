@@ -11,16 +11,17 @@ Backend: Rust (tokio, axum). Frontend: SvelteKit (static build, embedded into th
 
 ```bash
 git clone https://github.com/bebug/xdcc-hub.git && cd xdcc-hub
-cp .env.example .env          # set XDCC_UID/XDCC_GID to `id -u` / `id -g`
+cp .env.example .env          # set XDCC_UID/XDCC_GID to your normal user (`id -u` / `id -g`; not 0)
 docker compose up -d --build  # builds the UI and the binary inside the image (a few minutes the first time)
 docker compose logs -f        # the first start creates ./data/config.json
 ```
 
 Everything that matters lives in `./data` (`config.json`, `accounts.json` with the generated nicks and NickServ
-passwords, `downloads/`): back it up, keep it private. Edit `data/config.json` and `docker compose restart`.
+passwords, `downloads/`): back it up, keep it private. A small init step gives `./data` to `XDCC_UID:XDCC_GID` on
+every start (Docker would otherwise create it as root), so the hub can write there and you can edit the config. Edit `data/config.json` and `docker compose restart`.
 
 - **Network:** the compose file uses host networking, because mDNS (`xdcc.local`) and active DCC need it (Linux only).
-  The default bind is `127.0.0.1:8080` (this machine). For other devices set `XDCC_BIND=0.0.0.0:8080` in `.env` **and**
+  The default bind is `127.0.0.1:8741` (this machine; 8741 is an unusual port so it rarely clashes). For other devices set `XDCC_BIND=0.0.0.0:8741` in `.env` **and**
   `web_auth` in `data/config.json`. Docker Desktop (Mac/Windows) has no host networking: see the bridge variant at the end
   of `docker-compose.yml` (no mDNS, passive DCC only).
 - **Update:** `git pull && docker compose up -d --build`.

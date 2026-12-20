@@ -14,7 +14,7 @@ fail() { echo "FAIL: $1"; exit 1; }
 
 # 1) first start: the default config is copied, the hub gets config path + bind (default: loopback only)
 out=$(run env -u XDCC_BIND)
-echo "$out" | grep -q "ARGS: $t/data/config.json 127.0.0.1:8080" || fail "default args: $out"
+echo "$out" | grep -q "ARGS: $t/data/config.json 127.0.0.1:8741" || fail "default args: $out"
 echo "$out" | grep -q "CWD: $t/data" || fail "must run inside the data dir: $out"
 grep -q default "$t/data/config.json" || fail "default config not copied"
 grep -q "created" "$t/err" || fail "no notice about the new config"
@@ -25,4 +25,9 @@ run env XDCC_BIND=0.0.0.0:9000 >"$t/out"
 grep -q "ARGS: $t/data/config.json 0.0.0.0:9000" "$t/out" || fail "XDCC_BIND ignored: $(cat "$t/out")"
 grep -q mine "$t/data/config.json" || fail "existing config overwritten"
 [ ! -s "$t/err" ] || fail "unexpected notice: $(cat "$t/err")"
+# 3) a data dir the user cannot write to: a clear message and a non-zero exit, no cryptic cp error
+chmod 555 "$t/data"
+if run env XDCC_BIND=x >"$t/out" 2>"$t/err"; then fail "must refuse a read-only data dir"; fi
+grep -q "not writable" "$t/err" || fail "no helpful message: $(cat "$t/err")"
+chmod 755 "$t/data"
 echo "entrypoint ok"

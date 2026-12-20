@@ -28,16 +28,16 @@ RUN groupadd -g 10001 xdcc && useradd -u 10001 -g 10001 -M -d /data -s /usr/sbin
     && mkdir -p /app /data && chown xdcc:xdcc /data
 COPY --from=build /src/target/release/xdcc-hub /app/xdcc-hub
 COPY docker/config.default.json /app/config.default.json
-COPY docker/entrypoint.sh /app/entrypoint.sh
-RUN chmod 0755 /app/entrypoint.sh /app/xdcc-hub
+COPY docker/entrypoint.sh docker/fix-perms.sh /app/
+RUN chmod 0755 /app/entrypoint.sh /app/fix-perms.sh /app/xdcc-hub
 
 # config.json, accounts.json (generated nicks and NickServ passwords!) and downloads/ live here
 WORKDIR /data
 VOLUME ["/data"]
 USER 10001:10001
-ENV XDCC_BIND=127.0.0.1:8080
-EXPOSE 8080
+ENV XDCC_BIND=127.0.0.1:8741
+EXPOSE 8741
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD ["/bin/bash", "-c", "p=${XDCC_BIND##*:}; exec 3<>/dev/tcp/127.0.0.1/${p:-8080}"]
+    CMD ["/bin/bash", "-c", "p=${XDCC_BIND##*:}; exec 3<>/dev/tcp/127.0.0.1/${p:-8741}"]
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/app/entrypoint.sh"]

@@ -3,22 +3,39 @@
 # Host networking is the default: mDNS (xdcc.local) and active DCC (the bot connects back to you) need it.
 # It works on Linux only. On Docker Desktop (Mac/Windows) see the bridge variant at the end.
 services:
+  # Docker creates a missing ./data as root: give it to XDCC_UID:XDCC_GID before the hub starts
+  init-data:
+    image: xdcc-hub:local
+    pull_policy: never # built by the xdcc-hub service below
+    user: "0:0"
+    network_mode: none
+    entrypoint: ["/bin/sh", "/app/fix-perms.sh"]
+    environment:
+      XDCC_UID: "${XDCC_UID:-1000}"
+      XDCC_GID: "${XDCC_GID:-1000}"
+    volumes:
+      - ./data:/data
+    restart: "no"
+
   xdcc-hub:
     build: .
     image: xdcc-hub:local
     container_name: xdcc-hub
     restart: unless-stopped
     network_mode: host
+    depends_on:
+      init-data:
+        condition: service_completed_successfully
     # run as your own user so ./data belongs to you (override in .env: XDCC_UID / XDCC_GID)
     user: "${XDCC_UID:-1000}:${XDCC_GID:-1000}"
     environment:
-      # 127.0.0.1:8080 = this machine only. For other devices use 0.0.0.0:8080 AND set web_auth in data/config.json
-      XDCC_BIND: "${XDCC_BIND:-127.0.0.1:8080}"
+      # 127.0.0.1:8741 = this machine only. For other devices use 0.0.0.0:8741 AND set web_auth in data/config.json
+      XDCC_BIND: "${XDCC_BIND:-127.0.0.1:8741}"
     volumes:
       - ./data:/data
     stop_grace_period: 20s # the hub says QUIT to every IRC server before it exits
 
 # Bridge variant (no host networking; no mDNS, active DCC only with forwarded ports, so use passive DCC):
 #   - delete `network_mode: host`
-#   - add   ports: ["8080:8080"]   and   XDCC_BIND: "0.0.0.0:8080"
+#   - add   ports: ["8741:8741"]   and   XDCC_BIND: "0.0.0.0:8741"
 #   - set web_auth in data/config.json
