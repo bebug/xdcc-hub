@@ -255,6 +255,36 @@ mod tests {
         );
         assert_eq!(z(" ________________________________________________"), None);
 
+        // abandoned #porn-chat / #porn-hq: [P]-[HQ]-Search, bot name in brackets
+        for chan in ["#porn-chat", "#porn-hq"] {
+            let ph = |l| hit(parse("abandoned", chan, "[P]-[HQ]-Search", l));
+            assert_eq!(
+                ph(
+                    "[#1] PrimalFetish.22.08.18.Casey.Calvert.XXX.1080p.MP4-MaMi (5 gets -#- 532MB) Added: 15mins 34secs ago ooO( /msg [PhQ]-ReQuests XDCC SEND #63 )"
+                ),
+                t(
+                    "[PhQ]-ReQuests",
+                    63,
+                    "532MB",
+                    "PrimalFetish.22.08.18.Casey.Calvert.XXX.1080p.MP4-MaMi"
+                ),
+                "{chan}"
+            );
+            assert_eq!(
+                ph(
+                    "[#2] X-Art.26.07.02.Kitty.Wild.And.Maya.Sinn.The.Only.Way.Is.Up.XXX.1080p.MP4-NBQ (3 gets -#- 2.1GB) Added: 15mins 27secs ago ooO( /msg [PhQ]-ReQuests XDCC SEND #68 )"
+                ),
+                t(
+                    "[PhQ]-ReQuests",
+                    68,
+                    "2.1GB",
+                    "X-Art.26.07.02.Kitty.Wild.And.Maya.Sinn.The.Only.Way.Is.Up.XXX.1080p.MP4-NBQ"
+                ),
+                "{chan}"
+            );
+            assert_eq!(ph("No results found."), None);
+        }
+
         // scenep2p: TS-Search answers by notice, the bot name has pipes ("TS-APP|TW|REN")
         let sp = |l| hit(parse("scenep2p", "#The.Lounge", "TS-Search", l));
         assert_eq!(

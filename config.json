@@ -48,6 +48,22 @@
         {
           "name": "#zombie-warez",
           "join_only": true
+        },
+        {
+          "name": "#porn-chat",
+          "search": {
+            "reply": "notice",
+            "command": "!search {query}"
+          },
+          "result_pattern": "(?i)^\\[#\\d+\\]\\s+(?P<name>.+?)\\s+\\(\\s*\\d+\\s+gets\\s+-#-\\s+(?P<size>[^)\\s]+)\\s*\\)\\s+Added:.*?/msg\\s+(?P<bot>\\S+)\\s+xdcc send\\s+#(?P<pack>\\d+)"
+        },
+        {
+          "name": "#porn-hq",
+          "search": {
+            "reply": "notice",
+            "command": "!search {query}"
+          },
+          "result_pattern": "(?i)^\\[#\\d+\\]\\s+(?P<name>.+?)\\s+\\(\\s*\\d+\\s+gets\\s+-#-\\s+(?P<size>[^)\\s]+)\\s*\\)\\s+Added:.*?/msg\\s+(?P<bot>\\S+)\\s+xdcc send\\s+#(?P<pack>\\d+)"
         }
       ],
       "auth": {
