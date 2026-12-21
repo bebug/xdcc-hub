@@ -7,7 +7,7 @@ Backend: Rust (tokio, axum). Frontend: SvelteKit (static build, embedded into th
 
 > Use at your own risk: what you download is your own responsibility (copyright).
 
-## Run with Docker (x86-64 Linux)
+## Run with Docker (x86-64 and arm64)
 
 **Just the image** (no compose, no files; it ships a working default config):
 
@@ -267,4 +267,4 @@ run `testenv/setup.sh` once (downloads Ergo), then `testenv/start-testbed.sh`. N
 
 `scripts/release.sh <version>` checks the tree and the version in `Cargo.toml`, runs the tests, builds the image
 (`ghcr.io/bebug/xdcc-hub:<version>` and `:latest`), saves it as `dist/xdcc-hub-<version>-image.tar.gz` and tags `v<version>`; `PUSH=1` also
-pushes the image and the tag and creates the GitHub release (needs `docker login ghcr.io` and the `gh` CLI). Release notes: `RELEASE_NOTES.md`.
+pushes the multi-arch image (amd64 + arm64, cross-compiled, no emulator) and the tag and creates the GitHub release (needs `docker login ghcr.io` and the `gh` CLI). Release notes: `RELEASE_NOTES.md`.

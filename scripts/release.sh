@@ -37,6 +37,7 @@ fi
 
 # ---- image ----------------------------------------------------------------------------------
 say "docker build"
+# one local build for the archive and a quick check (host architecture); the registry gets amd64 + arm64 in PUSH mode
 run docker build --build-arg "VERSION=$V" -t "$IMG:$V" -t "$IMG:latest" -t xdcc-hub:local .
 mkdir -p dist
 say "image archive (for people without a registry: docker load < file)"
@@ -56,7 +57,8 @@ if [ "${PUSH:-}" != 1 ]; then
 
 Built and tagged locally. To publish:
   docker login ghcr.io -u bebug                 # token with write:packages, once
-  docker push $IMG:$V && docker push $IMG:latest
+  docker buildx create --name multi --driver docker-container     # once
+  docker buildx build --builder multi --platform linux/amd64,linux/arm64 --build-arg VERSION=$V -t $IMG:$V -t $IMG:latest --push .
   git push origin main "v$V"
   gh release create "v$V" --title "xdcc-hub $V" --notes-file RELEASE_NOTES.md dist/xdcc-hub-$V-image.tar.gz*
 (or: PUSH=1 scripts/release.sh $V does it, after you removed the tag with: git tag -d v$V)
@@ -67,8 +69,9 @@ fi
 
 # ---- publish --------------------------------------------------------------------------------
 say "push image"
-run docker push "$IMG:$V"
-run docker push "$IMG:latest"
+# multi-arch (amd64 + arm64, cross-compiled, no emulator): needs a docker-container builder, created once
+docker buildx inspect multi >/dev/null 2>&1 || run docker buildx create --name multi --driver docker-container
+run docker buildx build --builder multi --platform linux/amd64,linux/arm64 --build-arg "VERSION=$V" -t "$IMG:$V" -t "$IMG:latest" --push .
 say "push git"
 run git push origin main "v$V"
 say "GitHub release"
