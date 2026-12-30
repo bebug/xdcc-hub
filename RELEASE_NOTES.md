@@ -1,3 +1,9 @@
+# xdcc-hub 0.1.1
+
+- New settings for `docker run -e` (they override `config.json`): `XDCC_MAX_FILE_SIZE_MB`, `XDCC_PASSIVE_IP`,
+  `XDCC_AUTH_METHOD` and `XDCC_AUTH_METHOD_<SERVER_ID>`.
+- Download speed and ETA are updated once per second and no longer jitter.
+
 # xdcc-hub 0.1.0
 
 First release: a self-hosted XDCC downloader with a web UI, written in Rust (single binary, the UI is embedded).

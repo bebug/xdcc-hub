@@ -1,6 +1,6 @@
 [package]
 name = "xdcc-hub"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Search several IRC networks for XDCC packs, download them from a web UI"
