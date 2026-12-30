@@ -160,10 +160,17 @@ pub async fn scan_file(s: &ScanSettings, file: &Path) -> Result<Verdict> {
     }
     let work = async {
         if s.clamd.starts_with('/') {
-            let mut c = tokio::net::UnixStream::connect(&s.clamd)
-                .await
-                .with_context(|| format!("connect to clamd socket {}", s.clamd))?;
-            instream(&mut c, file).await
+            #[cfg(unix)]
+            {
+                let mut c = tokio::net::UnixStream::connect(&s.clamd)
+                    .await
+                    .with_context(|| format!("connect to clamd socket {}", s.clamd))?;
+                instream(&mut c, file).await
+            }
+            #[cfg(not(unix))]
+            {
+                bail!("clamd unix sockets do not exist on this system: use host:port")
+            }
         } else {
             let mut c = tokio::net::TcpStream::connect(&s.clamd)
                 .await
@@ -229,7 +236,6 @@ pub async fn process(s: &ScanSettings, download_dir: &Path, file: &Path) -> Outc
 
 /// Move an infected file to `<download_dir>/.quarantine/<name>.infected` (mode 0600).
 async fn quarantine(dir: &Path, file: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     let qdir = dir.join(".quarantine");
     tokio::fs::create_dir_all(&qdir).await?;
     let name = file
@@ -244,7 +250,11 @@ async fn quarantine(dir: &Path, file: &Path) -> Result<PathBuf> {
         });
         if !tokio::fs::try_exists(&target).await.unwrap_or(true) {
             tokio::fs::rename(file, &target).await?;
-            tokio::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tokio::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).await?;
+            }
             return Ok(target);
         }
     }

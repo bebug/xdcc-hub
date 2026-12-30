@@ -76,6 +76,14 @@ pub fn sanitize_filename(name: &str) -> Option<String> {
     let clean: String = base
         .chars()
         .filter(|c| !c.is_control() && !is_invisible(*c))
+        // not allowed in Windows file names (':' would even write a hidden stream of another file)
+        .map(|c| {
+            if cfg!(windows) && ":*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let clean = clean
         .trim()
@@ -408,13 +416,11 @@ async fn create_unique(dir: &Path, name: &str) -> Result<(File, PathBuf, PathBuf
             continue;
         }
         let part = dir.join(format!("{cand}.part"));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644) // never executable
-            .open(&part)
-            .await
-        {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o644); // never executable
+        match opts.open(&part).await {
             Ok(f) => return Ok((f, part, fin)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e).with_context(|| format!("create {}", part.display())),

@@ -48,6 +48,9 @@ else
     (cd dist && sha256sum "xdcc-hub-$V-image.tar.gz" > "xdcc-hub-$V-image.tar.gz.sha256")
 fi
 
+say "Windows zip"
+run scripts/build-windows.sh
+
 # ---- tag ------------------------------------------------------------------------------------
 say "tag v$V"
 run git tag -a "v$V" -m "xdcc-hub $V"
@@ -60,7 +63,7 @@ Built and tagged locally. To publish:
   docker buildx create --name multi --driver docker-container     # once
   docker buildx build --builder multi --platform linux/amd64,linux/arm64 --build-arg VERSION=$V -t $IMG:$V -t $IMG:latest --push .
   git push origin main "v$V"
-  gh release create "v$V" --title "xdcc-hub $V" --notes-file RELEASE_NOTES.md dist/xdcc-hub-$V-image.tar.gz*
+  gh release create "v$V" --title "xdcc-hub $V" --notes-file RELEASE_NOTES.md dist/xdcc-hub-$V-image.tar.gz* dist/xdcc-hub-$V-windows-x64.zip
 (or: PUSH=1 scripts/release.sh $V does it, after you removed the tag with: git tag -d v$V)
 Then, once, on github.com -> your profile -> Packages -> xdcc-hub -> Package settings: visibility "Public".
 EOF
@@ -76,8 +79,8 @@ say "push git"
 run git push origin main "v$V"
 say "GitHub release"
 if command -v gh >/dev/null 2>&1; then
-    run gh release create "v$V" --title "xdcc-hub $V" --notes-file RELEASE_NOTES.md "dist/xdcc-hub-$V-image.tar.gz" "dist/xdcc-hub-$V-image.tar.gz.sha256"
+    run gh release create "v$V" --title "xdcc-hub $V" --notes-file RELEASE_NOTES.md "dist/xdcc-hub-$V-image.tar.gz" "dist/xdcc-hub-$V-image.tar.gz.sha256" "dist/xdcc-hub-$V-windows-x64.zip"
 else
     echo "gh is not installed: create the release on https://github.com/bebug/xdcc-hub/releases/new?tag=v$V"
-    echo "(notes: RELEASE_NOTES.md, attach dist/xdcc-hub-$V-image.tar.gz and .sha256)"
+    echo "(notes: RELEASE_NOTES.md, attach dist/xdcc-hub-$V-image.tar.gz, .sha256 and the Windows zip)"
 fi

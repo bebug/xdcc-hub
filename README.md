@@ -92,6 +92,20 @@ docker run -d --name xdcc-hub -p 8741:8741 -p 49152-49199:49152-49199 \
   ghcr.io/bebug/xdcc-hub:latest
 ```
 
+### Login and reachability
+
+No new switch needed: `-e XDCC_WEB_AUTH=off` turns the login off, and `-p 127.0.0.1:8741:8741` makes the app
+reachable from this computer only. Use both together:
+
+```sh
+docker run -d --name xdcc-hub -p 127.0.0.1:8741:8741 -e XDCC_WEB_AUTH=off ghcr.io/bebug/xdcc-hub:latest
+```
+
+## Windows
+
+Unzip `xdcc-hub-<version>-windows-x64.zip` from the release page and double-click `start.bat`. The shipped config
+listens on `127.0.0.1` only, has no login and keeps downloads. Build it with `scripts/build-windows.sh` (needs Docker).
+
 ## Build and run
 
 ```bash

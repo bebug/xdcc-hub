@@ -126,6 +126,7 @@ async fn main() -> Result<()> {
 }
 
 /// Wait for Ctrl-C or SIGTERM; returns the name of the signal.
+#[cfg(unix)]
 async fn shutdown_signal() -> &'static str {
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut term), Ok(mut int)) = (
@@ -139,6 +140,14 @@ async fn shutdown_signal() -> &'static str {
         _ = term.recv() => "SIGTERM",
         _ = int.recv() => "SIGINT",
     }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() -> &'static str {
+    if tokio::signal::ctrl_c().await.is_err() {
+        return std::future::pending().await;
+    }
+    "Ctrl-C"
 }
 
 /// Does `bind` (`ip:port`) only accept connections from this machine?

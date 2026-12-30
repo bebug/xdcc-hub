@@ -121,13 +121,13 @@ impl AccountStore {
 
     fn save(&self) -> Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         let tmp = self.path.with_extension("json.tmp");
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        // Windows: the file inherits the permissions of the user's folder
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts
             .open(&tmp)
             .with_context(|| format!("write {}", tmp.display()))?;
         f.write_all(serde_json::to_string_pretty(&self.data)?.as_bytes())?;
