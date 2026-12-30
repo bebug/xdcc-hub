@@ -68,6 +68,7 @@ describe('Speed/ETA', () => {
     const b = sample(a, 1000, 2000);
     expect(b.speed).toBe(1000);
     expect(sample(b, 500, 3000).speed).toBe(0); // reset
+    expect(sample(b, 9000, 2500)).toBe(b); // too soon: unchanged
   });
   it('eta', () => {
     expect(etaSeconds({ total: 3000, received: 1000 }, 1000)).toBe(2);

@@ -75,7 +75,7 @@
   }
 
   let toasts = $state([]);
-  let speeds = $state({});
+  let rates = $state({}); // id -> {speed, eta}, refreshed once per second
   let samples = {};
   let toastId = 0;
   const seenDone = new Set();
@@ -89,7 +89,8 @@
   function track(d) {
     const s = sample(samples[d.id], d.received, Date.now());
     samples[d.id] = s;
-    speeds = { ...speeds, [d.id]: d.status === 'running' ? s.speed : 0 };
+    if (d.status !== 'running') rates = { ...rates, [d.id]: undefined };
+    else if (rates[d.id]?.t !== s.t) rates = { ...rates, [d.id]: { t: s.t, speed: s.speed, eta: etaSeconds(d, s.speed) } };
     if (d.status === 'done' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} finished`); }
     if (d.status === 'failed' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} failed`, 'err'); }
     if (d.status === 'cancelled' && !seenDone.has(d.id)) { seenDone.add(d.id); toast(`Download #${d.id} cancelled`); }
@@ -297,8 +298,8 @@
           <span>{pct(d)}%</span>
           <span>{formatBytes(d.received)}{d.total > 0 ? ` / ${formatBytes(d.total)}` : ''}</span>
           {#if d.status === 'running'}
-            <span>{formatBytes(speeds[d.id] ?? 0)}/s</span>
-            <span>ETA {formatEta(etaSeconds(d, speeds[d.id]))}</span>
+            <span class="speed">{formatBytes(rates[d.id]?.speed ?? 0)}/s</span>
+            <span class="eta">ETA {formatEta(rates[d.id]?.eta ?? null)}</span>
           {/if}
           <span class="grow"></span>
           {#if d.status === 'done' && d.expired}<span class="expired" title="The file was removed by the server's cleanup job">File removed (expired)</span>{:else if d.status === 'done'}<a href={withClient(`/api/downloads/${d.id}/file`, cid)} download>Save file {d.id}</a>{/if}
@@ -377,6 +378,9 @@
   .warn .status { color: var(--warn); }
   progress { width: 100%; height: 0.55rem; margin: 0.4rem 0; accent-color: var(--accent); }
   .dl-meta { display: flex; gap: 1rem; align-items: center; font-size: 0.85rem; color: var(--muted); font-family: var(--mono); flex-wrap: wrap; }
+  /* fixed widths: a longer number must not push its neighbours around */
+  .speed { min-width: 13ch; }
+  .eta { min-width: 12ch; }
   .grow { flex: 1; }
   h2 { font-size: 1rem; color: var(--muted); margin: 1.5rem 0 0.5rem; }
   .toasts { position: fixed; right: 1rem; bottom: 1rem; display: grid; gap: 0.5rem; z-index: 20; }

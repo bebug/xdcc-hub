@@ -321,9 +321,51 @@ impl Config {
     }
 
     pub fn parse(s: &str) -> Result<Config, ConfigError> {
-        let c: Config = serde_json::from_str(s)?;
+        Self::parse_with(s, |k| std::env::var(k).ok())
+    }
+
+    fn parse_with(s: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
+        let mut c: Config = serde_json::from_str(s)?;
+        c.apply_env(env)?;
         c.validate()?;
         Ok(c)
+    }
+
+    /// Environment overrides, so that `docker run -e ...` works without editing the file. They win
+    /// over the config file; empty values are ignored. `XDCC_AUTH_METHOD_<SERVER_ID>` wins over
+    /// `XDCC_AUTH_METHOD` (all servers).
+    fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
+        let get = |k: &str| {
+            env(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        if let Some(v) = get("XDCC_MAX_FILE_SIZE_MB") {
+            self.download.max_file_size_mb = v.parse().map_err(|_| {
+                ConfigError::Invalid(format!("XDCC_MAX_FILE_SIZE_MB '{v}' is not a whole number"))
+            })?;
+        }
+        if let Some(v) = get("XDCC_PASSIVE_IP") {
+            self.download.passive_ip = Some(v);
+        }
+        for s in &mut self.servers {
+            let id: String =
+                s.id.chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_uppercase()
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+            if let Some(m) =
+                get(&format!("XDCC_AUTH_METHOD_{id}")).or_else(|| get("XDCC_AUTH_METHOD"))
+            {
+                s.auth.method = m;
+            }
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -788,5 +830,35 @@ mod tests {
         );
         assert_eq!(a["search"], b["search"]);
         assert_eq!(a["download"], b["download"]);
+    }
+
+    #[test]
+    fn environment_overrides_the_file() {
+        let json = include_str!("../docker/config.default.json");
+        let c = Config::parse_with(json, |k| match k {
+            "XDCC_MAX_FILE_SIZE_MB" => Some("51200".into()),
+            "XDCC_PASSIVE_IP" => Some("203.0.113.7".into()),
+            "XDCC_AUTH_METHOD" => Some("none".into()),
+            "XDCC_AUTH_METHOD_RIZON" => Some("nickserv".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(c.download.max_file_size_mb, 51200);
+        assert_eq!(c.download.passive_ip.as_deref(), Some("203.0.113.7"));
+        for s in &c.servers {
+            let want = if s.id == "rizon" { "nickserv" } else { "none" };
+            assert_eq!(s.auth.method, want, "{}", s.id);
+        }
+        for (key, bad) in [
+            ("XDCC_MAX_FILE_SIZE_MB", "50GB"),
+            ("XDCC_MAX_FILE_SIZE_MB", "0"),
+            ("XDCC_PASSIVE_IP", "example.org"),
+            ("XDCC_AUTH_METHOD", "sasl"),
+        ] {
+            let r = Config::parse_with(json, |k| (k == key).then(|| bad.to_string()));
+            assert!(r.is_err(), "{key}={bad} must be refused");
+        }
+        // empty = not set
+        assert!(Config::parse_with(json, |_| Some(String::new())).is_ok());
     }
 }

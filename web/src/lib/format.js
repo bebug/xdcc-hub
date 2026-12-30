@@ -99,8 +99,10 @@ export function textFilter(results, text) {
  */
 export function sample(prev, received, now) {
   if (!prev || now <= prev.t || received < prev.received) return { t: now, received, speed: 0 };
+  // one new value per second: progress events arrive far too often to read
+  if (now - prev.t < 1000) return prev;
   const inst = ((received - prev.received) * 1000) / (now - prev.t);
-  const speed = prev.speed > 0 ? prev.speed * 0.6 + inst * 0.4 : inst;
+  const speed = prev.speed > 0 ? prev.speed * 0.7 + inst * 0.3 : inst;
   return { t: now, received, speed };
 }
 

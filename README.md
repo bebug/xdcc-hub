@@ -72,6 +72,26 @@ keep it private) and `downloads/`. It binds `127.0.0.1:8741`; for other devices 
 generated and printed in the log). Update: `git pull && docker compose up -d --build`. Without Docker Compose, `docker build -t xdcc-hub .`
 gives the same image; then `docker run -d --user 1000:1000 -v "$PWD/data:/data" -p 8741:8741 xdcc-hub:local`.
 
+### Settings via `docker run -e`
+
+These override `config.json`:
+
+| Variable | Meaning |
+|---|---|
+| `XDCC_MAX_FILE_SIZE_MB` | largest download in MiB (default 20480) |
+| `XDCC_PASSIVE_IP` | your public IPv4 for passive DCC; also publish `-p 49152-49199:49152-49199` |
+| `XDCC_AUTH_METHOD` | `none` or `nickserv`, for all servers |
+| `XDCC_AUTH_METHOD_<SERVER_ID>` | same for one server, e.g. `XDCC_AUTH_METHOD_ABJECTS` |
+
+`nickserv` needs an account: either `auth.auto_register` in the config, a saved one in `accounts.json`, or
+`XDCC_HUB_PASS_<SERVER_ID>` for an account registered under the configured nick. Otherwise that server does not log in.
+
+```sh
+docker run -d --name xdcc-hub -p 8741:8741 -p 49152-49199:49152-49199 \
+  -e XDCC_MAX_FILE_SIZE_MB=51200 -e XDCC_PASSIVE_IP=203.0.113.7 -e XDCC_AUTH_METHOD_ABJECTS=none \
+  ghcr.io/bebug/xdcc-hub:latest
+```
+
 ## Build and run
 
 ```bash
