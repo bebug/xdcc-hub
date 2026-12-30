@@ -8,15 +8,23 @@ COPY web/ ./
 RUN npx vite build
 
 FROM rust:1-bookworm AS build
-RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 && rm -rf /var/lib/apt/lists/* \
-    && rustup target add x86_64-pc-windows-gnu
+# llvm-mingw, not Debian's mingw: binutils writes a TLS directory that made the exe crash before main on newer Windows
+ADD --checksum=sha256:7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be \
+    https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz /tmp/llvm-mingw.tar.xz
+RUN mkdir /opt/llvm-mingw && tar -xf /tmp/llvm-mingw.tar.xz -C /opt/llvm-mingw --strip-components=1 && rm /tmp/llvm-mingw.tar.xz \
+    && rustup target add x86_64-pc-windows-gnullvm
+ENV PATH=/opt/llvm-mingw/bin:$PATH \
+    CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=x86_64-w64-mingw32-clang \
+    CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang \
+    AR_x86_64_pc_windows_gnullvm=llvm-ar \
+    RUSTFLAGS="-C target-feature=+crt-static"
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 # tests and include_str! need the default config
 COPY docker/config.default.json docker/
 COPY --from=web /src/web/build ./web/build
-RUN cargo build --release --locked --target x86_64-pc-windows-gnu
+RUN cargo build --release --locked --target x86_64-pc-windows-gnullvm
 
 FROM scratch
-COPY --from=build /src/target/x86_64-pc-windows-gnu/release/xdcc-hub.exe /
+COPY --from=build /src/target/x86_64-pc-windows-gnullvm/release/xdcc-hub.exe /
