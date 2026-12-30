@@ -1,3 +1,8 @@
+# xdcc-hub 0.1.2
+
+- Windows x64 build: unzip and run `start.bat` (this computer only, no login).
+- Removed again: `XDCC_AUTH_METHOD` and `XDCC_AUTH_METHOD_<SERVER_ID>`; set `auth.method` in the config.
+
 # xdcc-hub 0.1.1
 
 - New settings for `docker run -e` (they override `config.json`): `XDCC_MAX_FILE_SIZE_MB`, `XDCC_PASSIVE_IP`,

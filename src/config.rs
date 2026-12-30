@@ -332,8 +332,7 @@ impl Config {
     }
 
     /// Environment overrides, so that `docker run -e ...` works without editing the file. They win
-    /// over the config file; empty values are ignored. `XDCC_AUTH_METHOD_<SERVER_ID>` wins over
-    /// `XDCC_AUTH_METHOD` (all servers).
+    /// over the config file; empty values are ignored.
     fn apply_env(&mut self, env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
         let get = |k: &str| {
             env(k)
@@ -347,23 +346,6 @@ impl Config {
         }
         if let Some(v) = get("XDCC_PASSIVE_IP") {
             self.download.passive_ip = Some(v);
-        }
-        for s in &mut self.servers {
-            let id: String =
-                s.id.chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() {
-                            c.to_ascii_uppercase()
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-            if let Some(m) =
-                get(&format!("XDCC_AUTH_METHOD_{id}")).or_else(|| get("XDCC_AUTH_METHOD"))
-            {
-                s.auth.method = m;
-            }
         }
         Ok(())
     }
@@ -838,22 +820,15 @@ mod tests {
         let c = Config::parse_with(json, |k| match k {
             "XDCC_MAX_FILE_SIZE_MB" => Some("51200".into()),
             "XDCC_PASSIVE_IP" => Some("203.0.113.7".into()),
-            "XDCC_AUTH_METHOD" => Some("none".into()),
-            "XDCC_AUTH_METHOD_RIZON" => Some("nickserv".into()),
             _ => None,
         })
         .unwrap();
         assert_eq!(c.download.max_file_size_mb, 51200);
         assert_eq!(c.download.passive_ip.as_deref(), Some("203.0.113.7"));
-        for s in &c.servers {
-            let want = if s.id == "rizon" { "nickserv" } else { "none" };
-            assert_eq!(s.auth.method, want, "{}", s.id);
-        }
         for (key, bad) in [
             ("XDCC_MAX_FILE_SIZE_MB", "50GB"),
             ("XDCC_MAX_FILE_SIZE_MB", "0"),
             ("XDCC_PASSIVE_IP", "example.org"),
-            ("XDCC_AUTH_METHOD", "sasl"),
         ] {
             let r = Config::parse_with(json, |k| (k == key).then(|| bad.to_string()));
             assert!(r.is_err(), "{key}={bad} must be refused");
