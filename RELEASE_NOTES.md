@@ -1,6 +1,7 @@
 # xdcc-hub 0.1.2
 
-- Windows x64 build: unzip and run `start.bat` (this computer only, no login).
+- First Windows x64 build: unzip and run `start.bat` (this computer only, no login, address taken from `config.json`).
+- Windows: characters that are not allowed in file names are replaced.
 - Removed again: `XDCC_AUTH_METHOD` and `XDCC_AUTH_METHOD_<SERVER_ID>`; set `auth.method` in the config.
 
 # xdcc-hub 0.1.1
