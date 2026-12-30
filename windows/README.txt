@@ -2,7 +2,7 @@ XDCC Hub for Windows
 ====================
 
 1. Unzip the whole folder somewhere you can write to (e.g. Documents). Do not run it from inside the zip.
-2. Double-click start.bat. The browser opens http://127.0.0.1:8741
+2. Double-click start.bat. The browser opens the address from "bind" in config.json (http://127.0.0.1:8741)
    (if the page does not load, wait a moment and reload).
 3. Close the black window to stop.
 
